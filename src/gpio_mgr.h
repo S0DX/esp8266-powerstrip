@@ -25,8 +25,8 @@ public:
     // 24h 循环生效星期（位图：bit0=周一…bit6=周日；0x7F=全周）
     static void setCycleWeekdays(uint8_t wd);
     static uint8_t getCycleWeekdays();
-    static void markCycleSlaveOn();
-    static unsigned long cycleSlaveOnAgeMs();
+    static void markSlaveOn();            // 任意动作开启副继电器时记录时刻（拔除检测宽限期起点）
+    static unsigned long slaveOnAgeMs();  // 距最近一次副继电器开启的毫秒数
     static bool getRelaySlave();
 
     static void setLocked(bool locked);
@@ -176,7 +176,8 @@ private:
     static uint8_t cycle_start_h_, cycle_start_m_, cycle_end_h_, cycle_end_m_;
     static bool cycle_is_active_;
     static uint8_t relay_reason_;
-    static unsigned long cycle_slave_on_ms_;
+    static unsigned long cycle_slave_on_ms_;   // 副继电器最近一次开启时刻（宽限期用）
+    static unsigned long relay_reason_ts_;     // 原因设置时刻（防残留误标）
     static uint8_t cycle_weekdays_;
     static const uint8_t MAX_CYCLE_PERIODS = 6;
     struct CyclePeriod { uint8_t sh, sm, eh, em; };

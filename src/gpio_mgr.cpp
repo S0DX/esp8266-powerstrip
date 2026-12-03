@@ -53,6 +53,7 @@ uint8_t GPIOManager::cycle_end_h_ = 0;
 uint8_t GPIOManager::cycle_end_m_ = 0;
 bool GPIOManager::cycle_is_active_ = false;
 uint8_t GPIOManager::relay_reason_ = 0;
+unsigned long GPIOManager::relay_reason_ts_ = 0;
 unsigned long GPIOManager::cycle_slave_on_ms_ = 0;
 uint8_t GPIOManager::cycle_weekdays_ = 0x7F;
 GPIOManager::CyclePeriod GPIOManager::cycle_periods_[MAX_CYCLE_PERIODS] = {};
@@ -477,7 +478,8 @@ void GPIOManager::setRelayMaster(bool on) {
         stopTimer();
     }
     relay_master_state_ = on;
-    RelayLog::add(RelayLog::EV_CHANGE, relay_master_state_, relay_slave_state_, relay_reason_);
+    RelayLog::add(RelayLog::EV_CHANGE, relay_master_state_, relay_slave_state_,
+                  (millis() - relay_reason_ts_ < 2000UL) ? relay_reason_ : 0);
     relay_reason_ = 0;
     digitalWrite(RELAY_MASTER_PIN, on ? LOW : HIGH);
     if (on) {
@@ -503,7 +505,9 @@ void GPIOManager::setRelaySlave(bool on) {
         setRelayMaster(true);
     }
     relay_slave_state_ = on;
-    RelayLog::add(RelayLog::EV_CHANGE, relay_master_state_, relay_slave_state_, relay_reason_);
+    if (on) markSlaveOn();   // 任何动作开启副继电器 → 重置拔除检测宽限期
+    RelayLog::add(RelayLog::EV_CHANGE, relay_master_state_, relay_slave_state_,
+                  (millis() - relay_reason_ts_ < 2000UL) ? relay_reason_ : 0);
     relay_reason_ = 0;
     digitalWrite(RELAY_SLAVE_PIN, on ? LOW : HIGH);
     triggerRelayEnable();
@@ -534,6 +538,7 @@ void GPIOManager::setRelaySlaveDuringTimer() {
 
 void GPIOManager::setRelayReason(uint8_t r) {
     relay_reason_ = r;
+    relay_reason_ts_ = millis();
 }
 
 void GPIOManager::setCycleWeekdays(uint8_t wd) {
@@ -549,12 +554,12 @@ uint8_t GPIOManager::getCycleWeekdays() {
     return cycle_weekdays_;
 }
 
-void GPIOManager::markCycleSlaveOn() {
+void GPIOManager::markSlaveOn() {
     cycle_slave_on_ms_ = millis();
 }
 
-unsigned long GPIOManager::cycleSlaveOnAgeMs() {
-    if (cycle_slave_on_ms_ == 0) return (unsigned long)-1;   // 从未由循环开启
+unsigned long GPIOManager::slaveOnAgeMs() {
+    if (cycle_slave_on_ms_ == 0) return (unsigned long)-1;   // 从未开启过
     return (unsigned long)(millis() - cycle_slave_on_ms_);
 }
 
@@ -575,7 +580,9 @@ void GPIOManager::setRelays(bool master, bool slave) {
     }
     relay_master_state_ = master;
     relay_slave_state_ = slave;
-    RelayLog::add(RelayLog::EV_CHANGE, master, slave, relay_reason_);   // 持久化动作记录（含原因）
+    if (slave) markSlaveOn();   // 同上
+    RelayLog::add(RelayLog::EV_CHANGE, master, slave,
+                  (millis() - relay_reason_ts_ < 2000UL) ? relay_reason_ : 0);
     relay_reason_ = 0;
     digitalWrite(RELAY_MASTER_PIN, master ? LOW : HIGH);
     digitalWrite(RELAY_SLAVE_PIN, slave ? LOW : HIGH);
@@ -932,7 +939,7 @@ void GPIOManager::handleTimer() {
                 } else {
                     setRelays(true, !wifi_detect_only_master_);
                 }
-                markCycleSlaveOn();   // 记录循环上电时刻 → 拔除检测宽限期起点
+
             } else if (!should_be_on && cycle_is_active_) {
                 cycle_is_active_ = false;
                 DBG_PRINTF("[GPIO] Cycle OFF timeframe reached\n");

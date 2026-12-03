@@ -178,32 +178,34 @@ void loop() {
     // 注意局限：SY7T609 测的是总进线功率（主负载+从负载混合），主路有高于
     // 阈值的恒定负载时检测不会触发——宁可漏报不误动作（误关从会断电）。
     // 此前尝试的 EMA 均值差值方案被主负载波动污染，已废弃。
-    static int latch_low_pwr_count = 0;
+    static unsigned long latch_low_since = 0;   // 低功率持续起点（真实计时，非计次）
     bool latch_slave_on = GPIOManager::isLatched() && GPIOManager::getRelaySlave();
 
     // 循环刚上电的宽限期内不做拔除检测：负载（如设备本身）需要时间启动，
     // 否则会出现"循环 06:30 上电 → 空载 5 秒被拔除检测关掉"的误动作。
     // 注意只对"由循环开启"的这次生效，手动开启副继电器仍按原 5 秒判定。
-    bool in_cycle_grace = GPIOManager::cycleSlaveOnAgeMs() < CYCLE_PLUG_GRACE_MS;
-    if (in_cycle_grace) latch_low_pwr_count = 0;
+    bool in_cycle_grace = GPIOManager::slaveOnAgeMs() < CYCLE_PLUG_GRACE_MS;
+    if (in_cycle_grace) latch_low_since = 0;
 
-    if (latch_slave_on && !in_cycle_grace && SY7T609::isReady()) {
+    // 与普通模式保持一致：统一服从「拔除断电」开关（开关关闭时长通下也不做空载检测）
+    if (latch_slave_on && GPIOManager::isPowerOffEnabled() && !in_cycle_grace && SY7T609::isReady()) {
         float p = SY7T609::getPower();
         float th = GPIOManager::getPowerOffThreshold();
         // p > 0：计量未就绪/刚上电的 0 值不参与判定
         if (p > 0 && p < th) {
-            if (++latch_low_pwr_count >= 5) {
+            if (latch_low_since == 0) latch_low_since = millis();
+            if (millis() - latch_low_since >= 5000UL) {
                 GPIOManager::setRelayReason(6);   // 6=拔除（长通模式空载关副）
                 GPIOManager::setRelaySlave(false);
-                DBG_PRINTF("[PowerOff] Latch: slave load removed (power %.2fW < %.2fW x5s), slave OFF\n",
+                DBG_PRINTF("[PowerOff] Latch: slave load removed (power %.2fW < %.2fW for 5s), slave OFF\n",
                     p, th);
-                latch_low_pwr_count = 0;
+                latch_low_since = 0;
             }
         } else {
-            latch_low_pwr_count = 0;
+            latch_low_since = 0;
         }
     } else {
-        latch_low_pwr_count = 0;
+        latch_low_since = 0;
     }
 
     // 非长通：原有拔除断电（功率低于阈值全关）
@@ -264,6 +266,7 @@ GPIOManager::setRelayReason(6);  // 拔除断电
         }
 
         if (shouldStop) {
+            GPIOManager::setRelayReason(5);
             GPIOManager::setRelays(false, false);
             GPIOManager::stopBilling(stopReason);
             DBG_PRINTF("[Billing] Limit reached (reason=%d): used=%.2fWh, money=%.2f, time=%umin\n",
@@ -376,10 +379,12 @@ GPIOManager::setRelayReason(6);  // 拔除断电
                                 GPIOManager::startTimer(GPIOManager::getWiFiDetectRelayOnlyMaster() ? 1 : 0);
                                 DBG_PRINTF("[WiFiDetect] Target lost x2, power in use, starting countdown %dmin\n", GPIOManager::getTimerDuration());
                             } else {
+                                GPIOManager::setRelayReason(7);
                                 GPIOManager::setRelays(false, false);
                                 DBG_PRINTF("[WiFiDetect] Target lost x2, power low, relay OFF\n");
                             }
                         } else {
+                            GPIOManager::setRelayReason(7);
                             GPIOManager::setRelays(false, false);
                             DBG_PRINTF("[WiFiDetect] Target lost x2, relay OFF\n");
                         }
@@ -559,6 +564,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
         GPIOManager::getTimerSource() == 1) {
         DBG_PRINTF("[Button] Cancelling WiFi-detect countdown\n");
         GPIOManager::stopTimer();
+        GPIOManager::setRelayReason(8);
         GPIOManager::setRelays(false, false);
         return;
     }
@@ -571,6 +577,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
             unsigned long duration = now - g_btn_press_start;
             if (duration >= BUTTON_LONG_PRESS_MS) {
                 DBG_PRINTF("[Button] Long press in lock mode - turning off all relays\n");
+                GPIOManager::setRelayReason(8);
                 GPIOManager::setRelays(false, false);
             } else if (duration < BUTTON_SINGLE_CLICK_MS && GPIOManager::isButtonDetectEnabled()) {
                 DBG_PRINTF("[Button] Button detect scan requested in lock mode\n");
@@ -592,6 +599,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
             g_btn_state = BTN_FSM_IDLE;
             if (duration < BUTTON_SINGLE_CLICK_MS) {
                 bool on = !GPIOManager::getRelaySlave();
+                GPIOManager::setRelayReason(8);   // 8=按键
                 GPIOManager::setRelaySlave(on);
                 DBG_PRINTF("[Button] Latch mode: slave relay %s\n", on ? "ON" : "OFF");
             }
@@ -617,6 +625,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
                     GPIOManager::setRelaySlaveDuringTimer();
                     GPIOManager::setTimerTarget(0);
                 } else {
+                    GPIOManager::setRelayReason(8);   // 8=按键
                     GPIOManager::setRelaySlave(true);
                 }
                 g_btn_state = BTN_FSM_PRESSED;
@@ -645,6 +654,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
                     if (!masterOn && !slaveOn) {
                         // 全关：立即开主继电器，进入等待双按窗口
                         DBG_PRINTF("[Button] First press - enabling master relay, waiting %dms for second press\n", BUTTON_DOUBLE_WINDOW_MS);
+                        GPIOManager::setRelayReason(8);   // 8=按键
                         GPIOManager::setRelayMaster(true);
                         if (GPIOManager::isButtonAutoTimerEnabled() && GPIOManager::isTimerEnabled()) {
                             GPIOManager::setTimerSource(0);  // 手动源
@@ -662,6 +672,7 @@ void buttonCallback(ButtonHandler::ClickType type) {
                     } else {
                         // 主从都开：直接关闭所有继电器
                         DBG_PRINTF("[Button] Press while both relays on - turning off all relays\n");
+                        GPIOManager::setRelayReason(8);
                         GPIOManager::setRelays(false, false);
                         g_btn_state = BTN_FSM_IDLE;
                     }
@@ -701,6 +712,7 @@ void handleButtonStateMachine() {
                 DBG_PRINTF("[Button] Double-press window expired, keeping master relay on\n");
             } else {
                 DBG_PRINTF("[Button] Double-press window expired, turning off master relay\n");
+                GPIOManager::setRelayReason(8);
                 GPIOManager::setRelayMaster(false);
             }
             g_btn_state = BTN_FSM_IDLE;

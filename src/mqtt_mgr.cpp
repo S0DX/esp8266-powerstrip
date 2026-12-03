@@ -155,8 +155,10 @@ void MQTTManager::onMessage(char* topic, byte* payload, unsigned int length) {
     
     if (String(topic) == "PowerStrip/set/relay") {
         if (msg == "on") {
+            GPIOManager::setRelayReason(10);   // 10=MQTT
             GPIOManager::setRelays(true, true);
         } else if (msg == "off") {
+            GPIOManager::setRelayReason(10);   // 10=MQTT
             GPIOManager::setRelays(false, false);
         }
         publishStatus();

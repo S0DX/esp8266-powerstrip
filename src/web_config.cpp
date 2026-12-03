@@ -370,6 +370,7 @@ void WebConfigServer::init() {
                 log_req("rl-out");
                 return;
             }
+            GPIOManager::setRelayReason(9);   // 9=网页
             GPIOManager::setRelayMaster(newState);
             // 关闭主继电器时，同时关闭从继电器
             if (!newState) {
@@ -377,6 +378,7 @@ void WebConfigServer::init() {
             }
         } else if (w == "s") {
             bool newState = !GPIOManager::getRelaySlave();
+            GPIOManager::setRelayReason(9);   // 9=网页
             GPIOManager::setRelaySlave(newState);
             // 开启从继电器时，同时开启主继电器
             if (newState) {
