@@ -141,6 +141,7 @@ public:
     static void requestEEPROMCommit();
     static void flushPendingEEPROM(bool force = false);
     static void handleEnablePulse();
+    static bool isEnablePulseActive();
 
     static bool isButtonDetectEnabled();
     static void setButtonDetectEnabled(bool en);

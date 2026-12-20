@@ -676,6 +676,10 @@ void GPIOManager::handleEnablePulse() {
     }
 }
 
+bool GPIOManager::isEnablePulseActive() {
+    return enable_pulse_active_;
+}
+
 bool GPIOManager::getRelayMaster() {
     return relay_master_state_;
 }

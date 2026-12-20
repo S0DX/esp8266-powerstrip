@@ -2,6 +2,7 @@
 #include "sy7t609_def.h"
 #include "config.h"
 #include "gpio_mgr.h"
+#include "wifi_mgr.h"
 #include <Arduino.h>
 #include <ESP.h>
 
@@ -302,6 +303,10 @@ void SY7T609::init() {
     }
 }
 
+bool SY7T609::isBusy() {
+    return fsm_state_ != FSM_IDLE;
+}
+
 void SY7T609::handle() {
     // 若启动时计量芯片未应答，在主循环按间隔非阻塞重试，避免卡死 setup 或永久失效
     if (enabled_ && !flash_mode_ && gpio0_checked_ && !serial_ && init_retry_count_ < SY7T609_INIT_RETRY_MAX) {
@@ -313,9 +318,21 @@ void SY7T609::handle() {
     if (!canUseSerial()) return;
 
     // P3: 非阻塞状态机驱动，每次进 handle() 只推进一个状态，彻底消除 100ms 阻塞
+    // 空闲降频：继电器开启/活跃交互/常醒模式维持 1s 实时读取；继电器全关且空闲时适当拉长间隔省电
+    unsigned long readInterval = SY7T609_READ_INTERVAL;
+    if (ready_ && !GPIOManager::getRelayMaster() && !GPIOManager::getRelaySlave() &&
+        !WiFiManager::isRecentlyActive()) {
+        WiFiManager::PowerMode pm = WiFiManager::getPowerMode();
+        if (pm == WiFiManager::PWR_ULTRA) {
+            readInterval = 5000UL;
+        } else if (pm == WiFiManager::PWR_BALANCED) {
+            readInterval = 3000UL;
+        }
+    }
+
     switch (fsm_state_) {
         case FSM_IDLE: {
-            if (millis() - last_read_ < SY7T609_READ_INTERVAL) return;
+            if (millis() - last_read_ < readInterval) return;
             if (current_item_ >= ITEM_COUNT_) current_item_ = 0;
 
             const MeasurementItem& item = items_[current_item_];

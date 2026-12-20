@@ -18,6 +18,20 @@ void buttonCallback(ButtonHandler::ClickType type);
 void handleButtonStateMachine();
 void factoryReset();
 
+extern "C" void esp_delay(unsigned long ms);
+
+enum ButtonFsmState {
+    BTN_FSM_IDLE,        // 等待按钮
+    BTN_FSM_PRESSED,     // 按钮按下中
+    BTN_FSM_WAIT_SECOND  // 已开主继电器，等待 300ms 内第二次按下开从继电器
+};
+
+static ButtonFsmState g_btn_state = BTN_FSM_IDLE;
+static unsigned long g_btn_press_start = 0;
+static unsigned long g_btn_wait_start = 0;
+static bool g_btn_second_press = false;
+static bool g_btn_wait_open = false; // WAIT_SECOND 目标：true=开主继电器, false=关主继电器
+
 void setup() {
     Serial.begin(115200);
     delay(100);
@@ -161,8 +175,8 @@ void loop() {
     GPIOManager::handleEnablePulse();
     GPIOManager::flushPendingEEPROM();
     ESP.wdtFeed();
-    // P0: Web 请求处理期间跳过 SY7T609 读取（避免 100ms 阻塞导致 TCP ACK 超时）
-    if (!WebConfigServer::isWebRequestActive()) {
+    // P0: Web 请求或 HTTP OTA 刷写期间跳过 SY7T609 读取（避免阻塞或干扰 Flash 写入）
+    if (!WebConfigServer::isWebRequestActive() && !WebConfigServer::isOtaUpdating()) {
         SY7T609::handle();
     }
     ESP.wdtFeed();
@@ -303,7 +317,8 @@ void loop() {
         bool in_countdown = GPIOManager::isTimerRunning();
         unsigned long scanInterval = GPIOManager::getWiFiDetectScanInterval();
 
-        if (!in_countdown && !scan_in_progress && (long)(millis() - next_scan_time) >= 0 && !wifi_scan_active) {
+        if (!in_countdown && !scan_in_progress && (long)(millis() - next_scan_time) >= 0 &&
+            !wifi_scan_active && !WebConfigServer::isOtaUpdating() && !OTAManager::isUpdating()) {
             if (WiFiManager::isConnected() && WiFi.status() == WL_CONNECTED) {
                 // 人来上电无需探测隐藏 SSID，关闭后可大幅缩短扫描时长，降低页面卡顿
                 ESP.wdtFeed();
@@ -529,10 +544,35 @@ void loop() {
         }
     }
 
-    delay(1);
-    ESP.wdtFeed();  // 循环末尾再次喂狗，确保 delay 期间也被刷新
+    // 动态休眠节拍：
+    // - 常醒/活跃/交互/扫描/按键/计量收包/脉冲期间维持 delay(1) 零延迟响应
+    // - 均衡省电（Modem-sleep）空闲时 esp_delay(20) 降频省电
+    // - 极致省电（Light-sleep）空闲时 esp_delay(100) 允许 SDK 门控 CPU 时钟，按键中断与 mDNS RX 均可亚毫秒唤醒
+    unsigned long loopSleepMs = WiFiManager::recommendedLoopDelayMs();
+    if (loopSleepMs > 1) {
+        if (SY7T609::isBusy() ||
+            ButtonHandler::isActive() ||
+            g_btn_state != BTN_FSM_IDLE ||
+            GPIOManager::isEnablePulseActive() ||
+            wifi_scan_active ||
+            WebConfigServer::isWebRequestActive() ||
+            WebConfigServer::isOtaUpdating() ||
+            OTAManager::isUpdating()) {
+            loopSleepMs = 1;
+        }
+    }
+    ESP.wdtFeed();
+    if (loopSleepMs > 1) {
+        esp_delay(loopSleepMs);
+    } else {
+        delay(1);
+    }
+    ESP.wdtFeed();  // 循环末尾再次喂狗，确保休眠后立即刷新
 
-    if (millis() - last_print > 3000) {
+    // 降低周期性诊断日志频率（避免每 3 秒 12 行刷屏占用 CPU/UART 并冲刷系统日志缓冲）
+    unsigned long printInterval = (WiFiManager::getPowerMode() == WiFiManager::PWR_PERFORMANCE)
+                                ? 10000UL : 60000UL;
+    if (millis() - last_print > printInterval) {
         last_print = millis();
 
         if (!SY7T609::isEnabled()) {
@@ -564,27 +604,16 @@ void loop() {
     }
 }
 
-enum ButtonFsmState {
-    BTN_FSM_IDLE,        // 等待按钮
-    BTN_FSM_PRESSED,     // 按钮按下中
-    BTN_FSM_WAIT_SECOND  // 已开主继电器，等待 300ms 内第二次按下开从继电器
-};
-
-static ButtonFsmState g_btn_state = BTN_FSM_IDLE;
-static unsigned long g_btn_press_start = 0;
-static unsigned long g_btn_wait_start = 0;
-static bool g_btn_second_press = false;
-static bool g_btn_wait_open = false; // WAIT_SECOND 目标：true=开主继电器, false=关主继电器
-
 void factoryReset() {
     DBG_PRINTF("[Button] Long press - factory reset\n");
     ESP.wdtFeed();
     for (int i = 0; i < 1024; i++) {
         EEPROM.write(i, 0);
     }
-    // 保留出厂默认开启的配置项与当前布局版本号
+    // 保留出厂默认开启的配置项与当前布局版本号（默认省电档位：均衡省电）
     EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, 1);
-    EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 1);
+    EEPROM.write(EEPROM_POWER_MODE_ADDR, (uint8_t)WiFiManager::PWR_BALANCED);
+    EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 0);
     EEPROM.write(EEPROM_SYS_LOG_ENABLED_ADDR, 1);
     EEPROM.write(EEPROM_RED_LED_ADDR, 1);
     EEPROM.write(EEPROM_LAYOUT_VERSION_ADDR, EEPROM_LAYOUT_VERSION);

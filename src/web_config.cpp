@@ -13,13 +13,11 @@
 #include <EEPROM.h>
 #include <stdarg.h>
 #include <WiFiClient.h>
-#include <ESP8266HTTPUpdateServer.h>
-#include <ESP8266httpUpdate.h>
+#include <Updater.h>
 #include <StreamString.h>
 #include <DNSServer.h>
 
 std::unique_ptr<ESP8266WebServer> WebConfigServer::server_;
-std::unique_ptr<ESP8266HTTPUpdateServer> httpUpdater_;
 std::unique_ptr<DNSServer> dnsServer_;
 void (*WebConfigServer::save_callback_)(const char*, const char*) = nullptr;
 
@@ -94,6 +92,35 @@ static String jsonEscape(const char* src) {
 // P0: Web 请求优先级机制
 volatile bool WebConfigServer::web_request_active_ = false;
 unsigned long WebConfigServer::web_request_start_ = 0;
+volatile bool WebConfigServer::http_ota_active_ = false;
+unsigned long WebConfigServer::http_ota_last_ms_ = 0;
+
+static const char OTA_FORM_HTML[] PROGMEM =
+    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>固件更新</title></head><body style='font-family:sans-serif;padding:20px'>"
+    "<h3>手动上传固件 (.bin)</h3>"
+    "<form method='POST' action='/update' enctype='multipart/form-data'>"
+    "<input type='file' name='firmware' accept='.bin,.bin.gz' required><br><br>"
+    "<input type='submit' value='开始刷写'></form></body></html>";
+
+static bool ota_auth_ok = false;
+static bool ota_started = false;
+static size_t ota_written = 0;
+static char ota_error[96] = {0};
+
+static void setOtaError(const char* customMsg = nullptr) {
+    if (customMsg && customMsg[0]) {
+        strncpy(ota_error, customMsg, sizeof(ota_error) - 1);
+        ota_error[sizeof(ota_error) - 1] = '\0';
+        return;
+    }
+    StreamString str;
+    Update.printError(str);
+    str.trim();
+    strncpy(ota_error, str.length() ? str.c_str() : "Update failed", sizeof(ota_error) - 1);
+    ota_error[sizeof(ota_error) - 1] = '\0';
+}
 
 // /api/status 使用静态缓冲区，避免 1600 字节大数组压在栈上导致栈溢出
 static char status_buf[2048];
@@ -127,6 +154,14 @@ bool WebConfigServer::isWebRequestActive() {
     return web_request_active_;
 }
 
+bool WebConfigServer::isOtaUpdating() {
+    // 30s 无新数据块自动超时清除，防止异常断连锁死状态
+    if (http_ota_active_ && millis() - http_ota_last_ms_ > 30000UL) {
+        http_ota_active_ = false;
+    }
+    return http_ota_active_;
+}
+
 void WebConfigServer::markWebRequestStart() {
     web_request_active_ = true;
     web_request_start_ = millis();
@@ -146,10 +181,124 @@ bool WebConfigServer::isCriticalApi(const String& uri) {
 
 void WebConfigServer::init() {
     server_ = std::make_unique<ESP8266WebServer>(WEB_SERVER_PORT);
-    httpUpdater_ = std::make_unique<ESP8266HTTPUpdateServer>();
     dnsServer_ = std::make_unique<DNSServer>();
 
-    httpUpdater_->setup(server_.get(), "/update", "admin", "admin");
+    // 加固版 Web OTA 端点（替代默认 ESP8266HTTPUpdateServer）：
+    // - 刷写期间禁用休眠/扫描/计量，持续喂狗并维护继电器 10ms 脉冲；
+    // - 刷写前先刷盘未提交 EEPROM，校验 ESP8266 固件魔数 (0xE9 / gzip 0x1F8B)；
+    // - 失败时严格返回 HTTP 500 JSON（修复原库失败也返回 HTTP 200 导致前端误报成功的问题）。
+    server_->on("/update", HTTP_GET, []() {
+        WiFiManager::noteActivity();
+        if (!server_->authenticate("admin", "admin")) {
+            return server_->requestAuthentication();
+        }
+        server_->send_P(200, PSTR("text/html; charset=UTF-8"), OTA_FORM_HTML);
+    });
+    server_->on("/update", HTTP_OPTIONS, []() {
+        server_->sendHeader("Access-Control-Allow-Headers", "*");
+        server_->sendHeader("Access-Control-Allow-Origin", "*");
+        server_->send(200, "text/plain", "ok");
+    });
+    server_->on("/update", HTTP_POST, []() {
+        http_ota_active_ = false;
+        server_->sendHeader("Access-Control-Allow-Headers", "*");
+        server_->sendHeader("Access-Control-Allow-Origin", "*");
+        if (!ota_auth_ok) {
+            return server_->requestAuthentication();
+        }
+        if (ota_error[0] != '\0' || Update.hasError() || ota_written < 65536u) {
+            if (ota_error[0] == '\0') {
+                setOtaError(ota_written < 65536u ? "Firmware file too small or empty" : nullptr);
+            }
+            String resp = "{\"ok\":false,\"error\":\"" + jsonEscape(ota_error) + "\"}";
+            server_->send(500, "application/json", resp);
+            DBG_PRINTF("[OTA-HTTP] Failed: %s\n", ota_error);
+            return;
+        }
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"size\":%u,\"msg\":\"Update Success! Rebooting...\"}",
+                 (unsigned)ota_written);
+        server_->client().setNoDelay(true);
+        server_->send(200, "application/json", resp);
+        delay(150);
+        server_->client().stop();
+        ESP.wdtFeed();
+        ESP.restart();
+    }, []() {
+        HTTPUpload& upload = server_->upload();
+        if (upload.status == UPLOAD_FILE_START) {
+            ota_error[0] = '\0';
+            ota_started = false;
+            ota_written = 0;
+            ota_auth_ok = server_->authenticate("admin", "admin");
+            if (!ota_auth_ok) return;
+
+            http_ota_active_ = true;
+            http_ota_last_ms_ = millis();
+            WiFiManager::noteActivity();
+            WiFiManager::boostTxPower();
+            if (WiFi.scanComplete() >= 0) WiFi.scanDelete();
+            // 写 Flash 之前先把内存里挂起的 EEPROM 配置安全落盘
+            GPIOManager::flushPendingEEPROM(true);
+            ESP.wdtFeed();
+
+            uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000u) & 0xFFFFF000u;
+            if (!Update.begin(maxSketchSpace, U_FLASH)) {
+                setOtaError();
+                http_ota_active_ = false;
+                DBG_PRINTF("[OTA-HTTP] Update.begin failed: %s\n", ota_error);
+            } else {
+                ota_started = true;
+                DBG_PRINTF("[OTA-HTTP] Start: %s (free=%u)\n", upload.filename.c_str(), (unsigned)maxSketchSpace);
+            }
+        } else if (ota_auth_ok && upload.status == UPLOAD_FILE_WRITE && ota_started && ota_error[0] == '\0') {
+            http_ota_last_ms_ = millis();
+            ESP.wdtFeed();
+            GPIOManager::handleEnablePulse();
+            WiFiManager::noteActivity();
+            if (ota_written == 0 && upload.currentSize >= 2) {
+                bool isRawBin = (upload.buf[0] == 0xE9);
+                bool isGzipBin = (upload.buf[0] == 0x1F && upload.buf[1] == 0x8B);
+                if (!isRawBin && !isGzipBin) {
+                    setOtaError("Invalid ESP8266 firmware header");
+                    Update.end(false);
+                    ota_started = false;
+                    http_ota_active_ = false;
+                    return;
+                }
+            }
+            if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                setOtaError();
+                Update.end(false);
+                ota_started = false;
+                http_ota_active_ = false;
+            } else {
+                ota_written += upload.currentSize;
+            }
+        } else if (ota_auth_ok && upload.status == UPLOAD_FILE_END) {
+            ESP.wdtFeed();
+            if (ota_started && ota_error[0] == '\0') {
+                if (ota_written < 65536u) {
+                    setOtaError("Firmware file too small");
+                    Update.end(false);
+                } else if (!Update.end(true)) {
+                    setOtaError();
+                } else {
+                    DBG_PRINTF("[OTA-HTTP] Success: %u bytes\n", (unsigned)ota_written);
+                }
+            }
+            ota_started = false;
+            http_ota_active_ = false;
+        } else if (ota_auth_ok && upload.status == UPLOAD_FILE_ABORTED) {
+            if (ota_started) {
+                Update.end(false);
+            }
+            setOtaError("Upload aborted");
+            ota_started = false;
+            http_ota_active_ = false;
+        }
+        esp_yield();
+    });
 
     // 启动 DNS 服务器，实现 Captive Portal (强制门户) 拦截所有域名解析请求重定向到 ESP
     dnsServer_->start(53, "*", WiFi.softAPIP());
@@ -277,7 +426,7 @@ void WebConfigServer::init() {
             "\"be\":%s,\"bt\":%.2f,\"bm\":%.2f,\"btt\":%d,\"bmo\":%d,\"bu\":%.2f,\"bum\":%.2f,\"but\":%u,\"bsr\":%d,\"ep\":%.2f,\"mo\":%.2f,\"lm\":%.2f,"
             "\"de\":%s,\"dt\":\"%s\",\"dl\":%s,\"dr\":%d,\"dm\":\"%s\",\"dp\":%s,\"pc\":%s,\"ds\":%d,\"ts\":%d,\"om\":%s,\"bd\":%s,"
             "\"mqe\":%s,\"mqs\":\"%s\",\"mqp\":%d,\"mqu\":\"%s\",\"mqpw\":\"%s\","
-            "\"ap\":\"%s\",\"aps\":\"%s\",\"host\":\"%s\",\"cv\":%d,\"bat\":%s,\"acap\":%s,\"wtpl\":%s,\"syslog\":%s,\"slp\":%d,\"mda\":%s,\"rst\":\"%s\"}",
+            "\"ap\":\"%s\",\"aps\":\"%s\",\"host\":\"%s\",\"cv\":%d,\"bat\":%s,\"acap\":%s,\"wtpl\":%s,\"syslog\":%s,\"slp\":%d,\"mda\":%s,\"pm\":%d,\"apon\":%s,\"txp\":%.1f,\"rst\":\"%s\"}",
             WiFiManager::isConnected() ? "true" : "false",
             ip.c_str(),
             escSsid.c_str(),
@@ -348,6 +497,9 @@ void WebConfigServer::init() {
             log_buffer_is_enabled() ? "true" : "false",
             (int)WiFi.getSleepMode(),
             WiFiManager::isMdnsAlways() ? "true" : "false",
+            (int)WiFiManager::getPowerMode(),
+            WiFiManager::isAPActive() ? "true" : "false",
+            WiFiManager::getCurrentTxPower(),
             escReset.c_str()
         );
         int len = (int)strnlen(status_buf, sizeof(status_buf));
@@ -793,9 +945,10 @@ void WebConfigServer::init() {
         for (int i = 0; i < 1024; i++) {
             EEPROM.write(i, 0);
         }
-        // 保留出厂默认开启的配置项与当前布局版本号
+        // 保留出厂默认开启的配置项与当前布局版本号（默认省电档位：均衡省电）
         EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, 1);
-        EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 1);
+        EEPROM.write(EEPROM_POWER_MODE_ADDR, (uint8_t)WiFiManager::PWR_BALANCED);
+        EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 0);
         EEPROM.write(EEPROM_SYS_LOG_ENABLED_ADDR, 1);
         EEPROM.write(EEPROM_RED_LED_ADDR, 1);
         EEPROM.write(EEPROM_LAYOUT_VERSION_ADDR, EEPROM_LAYOUT_VERSION);
@@ -821,19 +974,43 @@ void WebConfigServer::init() {
         server_->send(200, "application/json", "{\"ok\":true}");
     });
 
-    // 功耗排障：当前 WiFi 休眠模式（0=NONE 1=LIGHT 2=MODEM）与空闲秒数
+    // 功耗排障：当前 WiFi 休眠模式（0=NONE 1=LIGHT 2=MODEM）、档位、热点状态、发射功率与空闲秒数
+    // 注：不调用 log_req/noteActivity，方便外部脚本观测真实休眠状态而不打断休眠
     server_->on("/api/pwr", HTTP_GET, []() {
-        char b[64];
-        snprintf(b, sizeof(b), "{\"slp\":%d,\"idle\":%lu}",
-                 (int)WiFi.getSleepMode(), WiFiManager::idleSeconds());
+        char b[128];
+        snprintf(b, sizeof(b), "{\"mode\":%d,\"slp\":%d,\"apon\":%s,\"txp\":%.1f,\"idle\":%lu}",
+                 (int)WiFiManager::getPowerMode(),
+                 (int)WiFi.getSleepMode(),
+                 WiFiManager::isAPActive() ? "true" : "false",
+                 WiFiManager::getCurrentTxPower(),
+                 WiFiManager::idleSeconds());
         server_->send(200, "application/json", b);
     });
 
-    // 保持局域网域名常醒开关（功耗优化卡片）
+    // 省电档位 API：0=常醒(NONE_SLEEP) 1=均衡(Modem-sleep) 2=极致(Light-sleep)
+    server_->on("/api/power_mode", HTTP_GET, []() {
+        if (server_->hasArg("mode")) {
+            int m = server_->arg("mode").toInt();
+            if (m < 0 || m > 2) {
+                server_->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid mode\"}");
+                return;
+            }
+            WiFiManager::setPowerMode((WiFiManager::PowerMode)m);
+        }
+        char b[96];
+        snprintf(b, sizeof(b), "{\"ok\":true,\"mode\":%d,\"slp\":%d,\"apon\":%s}",
+                 (int)WiFiManager::getPowerMode(),
+                 (int)WiFi.getSleepMode(),
+                 WiFiManager::isAPActive() ? "true" : "false");
+        server_->send(200, "application/json", b);
+    });
+
+    // 保持局域网域名常醒开关（向后兼容接口，映射到省电档位）
     server_->on("/api/mdnsaw", HTTP_GET, []() {
         WiFiManager::setMdnsAlways(server_->arg("enabled") == "true");
         server_->send(200, "application/json",
-            String("{\"enabled\":") + (WiFiManager::isMdnsAlways() ? "true" : "false") + "}");
+            String("{\"enabled\":") + (WiFiManager::isMdnsAlways() ? "true" : "false") +
+            ",\"mode\":" + String((int)WiFiManager::getPowerMode()) + "}");
     });
 
     // 继电器动作记录（EEPROM 持久化，掉电保留，环形 24 条）
@@ -994,11 +1171,13 @@ void WebConfigServer::init() {
         server_->send(200, "application/json", response);
     });
 
-    // 版本查询：设备端 TLS 受 RAM 限制不可用，更新检测由前端浏览器直查
-    // GitHub API（CORS 允许）后与 cur 比对
+    // 版本与可用 OTA 空间查询：设备端 TLS 受 RAM 限制不可用，更新检测由前端浏览器直查
+    // jsDelivr 多镜像 / GitHub API 后与 cur 比对，并可预校验 freeSpace
     server_->on("/api/checkupdate", HTTP_GET, []() {
-        char buf[96];
-        snprintf(buf, sizeof(buf), "{\"ok\":true,\"cur\":\"%s\"}", VERSION);
+        char buf[144];
+        uint32_t freeSpace = (ESP.getFreeSketchSpace() - 0x1000u) & 0xFFFFF000u;
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"cur\":\"%s\",\"freeSpace\":%u,\"chip\":\"esp8266\"}",
+                 VERSION, (unsigned)freeSpace);
         server_->send(200, "application/json", buf);
     });
 

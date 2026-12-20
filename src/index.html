@@ -138,6 +138,9 @@ pre{scrollbar-width:none}
 .settings-footer .f2 a{color:#007aff;text-decoration:none}
 .upd-badge{background:#faeeda;color:#854f0b;border-radius:8px;padding:8px 12px;font-size:12px;margin-top:10px;display:flex;justify-content:space-between;align-items:center}
 .upd-badge .ub{font-weight:500}
+.pwr-seg{display:flex;background:#e5e5ea;border-radius:10px;padding:3px;gap:3px;margin:8px 0 6px}
+.pwr-seg button{flex:1;border:none;background:transparent;border-radius:8px;padding:7px 4px;font-size:13px;color:#3c3c43;cursor:pointer;font-weight:500;transition:all .15s}
+.pwr-seg button.on{background:#fff;color:#007aff;font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.12)}
 </style>
 </head>
 <body>
@@ -511,21 +514,27 @@ pre{scrollbar-width:none}
   <span style="font-size:14px">W</span>
   <button class="timer-btn" style="width:auto;margin:0 0 0 auto;padding:0 12px;height:32px;font-size:13px" onclick="savePowerOff()">保存</button>
 </div>
+<div class="info-row" style="margin-top:12px;margin-bottom:4px">
+  <span class="lbl">省电档位</span>
+  <span id="pwrMeta" style="font-size:12px;color:#8e8e93">--</span>
+</div>
+<div class="pwr-seg" id="pwrModeSeg">
+  <button type="button" data-m="0" onclick="setPowerMode(0)">常醒</button>
+  <button type="button" data-m="1" onclick="setPowerMode(1)">均衡 (推荐)</button>
+  <button type="button" data-m="2" onclick="setPowerMode(2)">极致</button>
+</div>
+<p id="pwrModeDesc" style="font-size:11px;color:#8e8e93;margin:4px 0 0;line-height:1.55">均衡：联网后自动关热点（断网自动恢复）+ Modem-sleep，芯片降耗 ~70% 且 power.local 稳定；极致：纯 STA + Light-sleep + 按键/mDNS 中断秒醒，单芯片空闲低至 ~3–8 mA（长闲首包多 100–300ms）。</p>
+<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">当前休眠：<span id="pwrSlp" style="color:#34c759">--</span></p>
 <div class="info-row" style="margin-top:12px;margin-bottom:10px">
-  <span class="lbl">STA 连接后自动关闭 AP</span>
+  <span class="lbl">STA 连接后自动关闭 AP（常醒模式）</span>
   <div class="toggle" id="autoCloseAPToggle" onclick="toggleAutoCloseAP()"></div>
 </div>
-<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">开启后 STA 连接 5 分钟自动关闭 AP，STA 断开时自动恢复。默认关闭，关闭前可通过 AP 访问此开关。</p>
-<div class="info-row" style="margin-top:12px;margin-bottom:4px">
-  <span class="lbl">保持局域网域名常醒</span>
-  <div class="toggle" id="mdaToggle" onclick="toggleMdnsAlways()"></div>
-</div>
-<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">关闭时空闲 5 分钟自动进入省电模式（WiFi 间歇休眠，省约 50mA，芯片降温 5-8°C）；开启后 WiFi 保持常醒，power.local 随时可解析，但功耗回到最高。当前：<span id="pwrSlp" style="color:#34c759">--</span></p>
+<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">均衡/极致省电模式会自动关闭冗余热点并在 STA 断开时恢复；常醒模式下由该开关手动控制（5 分钟窗口）。</p>
 <div class="info-row" style="margin-top:12px;margin-bottom:10px">
   <span class="lbl">限制 WiFi 发射功率</span>
   <div class="toggle" id="wifiTxPowerToggle" onclick="toggleWiFiTxPower()"></div>
 </div>
-<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">开启后将弱信号下的最大发射功率从 14dBm 降到 10dBm，可降低峰值电流与功耗，可能改善继电器异响。</p>
+<p style="font-size:11px;color:#8e8e93;margin:4px 0 0">开启后将弱信号最大发射功率从 14dBm 降到 12dBm，进一步降低峰值电流与功耗，并改善继电器异响。</p>
 </div>
 
 <div class="card">
@@ -761,10 +770,12 @@ function update(){
     var vts=document.querySelectorAll('.verTxt');
     for(var i=0;i<vts.length;i++)vts[i].textContent=d.ver;
     var uc=document.getElementById('updCur'); if(uc)uc.textContent=d.ver;
-    var ub=document.getElementById('updBadge');
-    if(ub){
-      if(d.uav){var lv=document.getElementById('updLv');if(lv)lv.textContent=d.ulv;ub.style.display='flex';}
-      else ub.style.display='none';
+    if(VERSION_STR && !_autoUpdChecked){
+      _autoUpdChecked=true;
+      autoCheckUpdateSilent();
+    }
+    if(_latestUpd && _latestUpd.found && semverGt(_latestUpd.ver, VERSION_STR)){
+      renderUpdateState({ok:true,av:true,lv:_latestUpd.ver});
     }
     _latch=!!d.lt;
     var lt=document.getElementById('lt'); if(lt){if(_latch)lt.classList.add('on');else lt.classList.remove('on');}
@@ -832,13 +843,33 @@ function update(){
 
     var slog=document.getElementById('sysLogToggle');
     if(slog){if(d.syslog)slog.classList.add('on');else slog.classList.remove('on');}
-    var mdat=document.getElementById('mdaToggle');
-    if(mdat){if(d.mda)mdat.classList.add('on');else mdat.classList.remove('on');}
     if(typeof d.wd==='number')renderWeekdays(d.wd);
+    if(typeof d.pm==='number')renderPowerMode(d.pm);
+    var pmeta=document.getElementById('pwrMeta');
+    if(pmeta){
+      var parts=[];
+      if(typeof d.apon==='boolean')parts.push(d.apon?'热点开':'纯STA');
+      if(typeof d.txp==='number')parts.push(d.txp.toFixed(0)+'dBm');
+      pmeta.textContent=parts.join(' · ')||'--';
+    }
     var slpEl=document.getElementById('pwrSlp');
     if(slpEl){
-      slpEl.textContent=(d.slp===2?'省电模式（WiFi 休眠）':'常醒（WiFi 不休眠）');
-      slpEl.style.color=(d.slp===2?'#34c759':'#8e8e93');
+      if(d.slp===1){
+        slpEl.textContent='深度休眠 (Light-sleep)';
+        slpEl.style.color='#34c759';
+      }else if(d.slp===2){
+        slpEl.textContent='节能休眠 (Modem-sleep)';
+        slpEl.style.color='#34c759';
+      }else if(d.pm===0){
+        slpEl.textContent='全速常醒（WiFi 不休眠）';
+        slpEl.style.color='#8e8e93';
+      }else if(d.apon){
+        slpEl.textContent='联网等待自动关热点后进入休眠';
+        slpEl.style.color='#ff9500';
+      }else{
+        slpEl.textContent='交互活跃中（离开页面 '+(d.pm===2?'30':'60')+'s 后自动休眠）';
+        slpEl.style.color='#007aff';
+      }
     }
     var slc=document.getElementById('sysLogContainer');
     var clc=document.getElementById('crashLogContainer');
@@ -1034,14 +1065,25 @@ function updateLog(){
     el.scrollTop=el.scrollHeight;
   }).catch(function(e){console.log('Log fetch error:',e);});
 }
-function toggleMdnsAlways(){
-  var el=document.getElementById('mdaToggle');
-  var enabled=el?!el.classList.contains('on'):false;
-  fetch('/api/mdnsaw?enabled='+(enabled?'true':'false'))
+function renderPowerMode(mode){
+  var seg=document.getElementById('pwrModeSeg');
+  if(!seg)return;
+  var btns=seg.querySelectorAll('button');
+  for(var i=0;i<btns.length;i++){
+    if(parseInt(btns[i].getAttribute('data-m'),10)===mode)btns[i].classList.add('on');
+    else btns[i].classList.remove('on');
+  }
+}
+function setPowerMode(mode){
+  renderPowerMode(mode);
+  fetch('/api/power_mode?mode='+mode)
     .then(function(r){return r.json();}).then(function(d){
-      if(el){if(d.enabled)el.classList.add('on');else el.classList.remove('on');}
-      showToast(d.enabled?'已开启：WiFi 保持常醒（域名随时可用）':'已关闭：空闲后自动进入省电模式');
-      update();
+      if(d.ok){
+        renderPowerMode(d.mode);
+        var tips=['已切换为常醒模式（WiFi 永不休眠）','已切换为均衡省电（Modem-sleep，兼顾 power.local 与低功耗）','已切换为极致省电（Light-sleep + 中断秒醒，单芯片极致节能）'];
+        showToast(tips[d.mode]||'已更新省电档位');
+        update();
+      }
     }).catch(function(){showToast('设置失败：设备无响应');});
 }
 
@@ -1357,10 +1399,20 @@ function sha256Hex(bytes) {
     return out;
 }
 
-// ===== 检查更新：浏览器直查 GitHub API（设备端 TLS 受 RAM 限制不可用）=====
-// 每小时最多查一次（localStorage 节流），跨页面共享
+// ===== 在线固件更新：浏览器端多源并行检测 + 多镜像容错下载 + SHA-256 校验 + 加固 /update 刷写 =====
+// 设备端因 ESP8266 RAM 限制无法建立外部 TLS，由浏览器直连 CDN/GitHub 下载并校验后推送至局域网设备
+var UPD_REPO='S0DX/esp8266-powerstrip';
+var CDN_MIRRORS=[
+  'https://cdn.jsdelivr.net/gh/'+UPD_REPO+'@',
+  'https://fastly.jsdelivr.net/gh/'+UPD_REPO+'@',
+  'https://gcore.jsdelivr.net/gh/'+UPD_REPO+'@',
+  'https://raw.githubusercontent.com/'+UPD_REPO+'/'
+];
+var _latestUpd=null;
+var _autoUpdChecked=false;
+
 function semverGt(a,b){
-  var pa=String(a).split('.'),pb=String(b).split('.');
+  var pa=String(a||'').replace(/^v/,'').split('.'),pb=String(b||'').replace(/^v/,'').split('.');
   for(var i=0;i<4;i++){
     var x=parseInt(pa[i]||'0',10)||0,y=parseInt(pb[i]||'0',10)||0;
     if(x!==y)return x>y;
@@ -1375,133 +1427,217 @@ function frontLog(m){
     i.src='/api/frontlog?m='+encodeURIComponent(m)+'&t='+Date.now();
   }catch(e){}
 }
+function fetchWithTimeout(url,opts,timeoutMs){
+  var ctrl=null,to=null;
+  var o=opts?Object.assign({},opts):{};
+  try{
+    if(window.AbortController){
+      ctrl=new AbortController();
+      o.signal=ctrl.signal;
+      to=setTimeout(function(){try{ctrl.abort();}catch(e){}},timeoutMs||5000);
+    }
+  }catch(e){}
+  return fetch(url,o).then(function(r){
+    if(to)clearTimeout(to);
+    return r;
+  },function(err){
+    if(to)clearTimeout(to);
+    throw err;
+  });
+}
 function setUpdBtn(en){
   var b=document.getElementById('autoUpdBtn');
   if(!b)return;
   b.disabled=!en;
   b.style.opacity=en?'1':'.45';
 }
+function mirrorPathUrl(base,ref,relPath){
+  // raw.githubusercontent.com 使用 /<ref>/<path>，jsDelivr 使用 @<ref>/<path>
+  return base+ref+'/'+relPath;
+}
+function fetchShaFromMirrors(ver,idx){
+  idx=idx||0;
+  if(idx>=CDN_MIRRORS.length)return Promise.resolve('');
+  var url=mirrorPathUrl(CDN_MIRRORS[idx],'v'+ver,'dist/firmware-'+ver+'.bin.sha256')+'?t='+Date.now();
+  return fetchWithTimeout(url,{cache:'no-store'},4000)
+    .then(function(r){return r.ok?r.text():'';})
+    .then(function(t){
+      var m=String(t||'').trim().match(/^([0-9a-fA-F]{64})\b/);
+      if(m)return m[1].toLowerCase();
+      return fetchShaFromMirrors(ver,idx+1);
+    })
+    .catch(function(){return fetchShaFromMirrors(ver,idx+1);});
+}
+function autoCheckUpdateSilent(){
+  // 静默自动检测（30 分钟节流一次，不弹窗，仅发现新版本时亮起提示徽章与一键升级按钮）
+  try{
+    var lastTs=parseInt(localStorage.getItem('ps_upd_ts')||'0',10)||0;
+    var cachedVer=localStorage.getItem('ps_upd_ver')||'';
+    var cachedSha=localStorage.getItem('ps_upd_sha')||'';
+    var cachedSize=parseInt(localStorage.getItem('ps_upd_size')||'0',10)||0;
+    if(Date.now()-lastTs<1800000 && cachedVer){
+      if(semverGt(cachedVer,VERSION_STR)){
+        _latestUpd={found:true,ver:cachedVer,sha256:cachedSha,size:cachedSize};
+        setUpdBtn(true);
+        renderUpdateState({ok:true,av:true,lv:cachedVer});
+      }
+      return;
+    }
+  }catch(e){}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return;
+  fetchLatestInfo(function(d){
+    try{
+      localStorage.setItem('ps_upd_ts',String(Date.now()));
+      if(d.found){
+        localStorage.setItem('ps_upd_ver',d.ver);
+        localStorage.setItem('ps_upd_sha',d.sha256||'');
+        localStorage.setItem('ps_upd_size',String(d.size||0));
+      }else if(d.upToDate){
+        localStorage.setItem('ps_upd_ver',VERSION_STR);
+        localStorage.setItem('ps_upd_sha','');
+      }
+    }catch(e){}
+    if(d.found){
+      _latestUpd=d;
+      setUpdBtn(true);
+      renderUpdateState({ok:true,av:true,lv:d.ver});
+    }
+  });
+}
 var _checkingNow=false;
 function checkUpdateNow(){
   if(_checkingNow)return;
   _checkingNow=true;
   var row=document.getElementById('updRow');
-  row.textContent='正在检查更新（jsDelivr 探测）…';
+  row.textContent='正在多源检测最新版本…';
   frontLog('CHECK start ver='+VERSION_STR);
   fetchLatestInfo(function(d){
     _checkingNow=false;
     if(!d.found){
+      _latestUpd=null;
       setUpdBtn(false);
+      renderUpdateState({ok:!d.err,av:false,lv:d.ver||VERSION_STR});
       row.textContent=d.err?('检查失败：'+d.err):('当前已是最新版本 v'+VERSION_STR);
       frontLog('CHECK miss '+(d.err||'up-to-date'));
       return;
     }
+    _latestUpd=d;
+    try{
+      localStorage.setItem('ps_upd_ts',String(Date.now()));
+      localStorage.setItem('ps_upd_ver',d.ver);
+      localStorage.setItem('ps_upd_sha',d.sha256||'');
+      localStorage.setItem('ps_upd_size',String(d.size||0));
+    }catch(e){}
     frontLog('CHECK hit v'+d.ver);
     setUpdBtn(true);
     renderUpdateState({ok:true,av:true,lv:d.ver});
-    row.innerHTML='当前版本 v'+VERSION_STR+' · 最新 '+d.ver+'（校验值已取得）';
+    var szTxt=d.size?(' · '+Math.round(d.size/1024)+'KB'):'';
+    row.textContent='当前 v'+VERSION_STR+' · 发现新版本 v'+d.ver+szTxt+'（校验值就绪）';
   });
 }
 function doUpgradeNow(){
   autoUpgradeFull();
 }
-// ===== 探测式版本发现：从当前版本向上逐个探测 jsDelivr tag 资源 =====
-// 依赖发版时 dist/ 内同时包含 firmware-x.y.z.bin 与 .bin.sha256
-var CDN='https://cdn.jsdelivr.net/gh/S0DX/esp8266-powerstrip@';
 
-// 版本发现（三源并行取最大，各自独立容错）：
-//   A. jsDelivr 列表 API（国内可达，有索引延迟）
-//   B. @latest/dist/latest.json（固定地址，各边缘缓存不一致）
-//   C. GitHub API releases/latest（实时，国内常被墙 → 2.5s 超时后忽略）
+// 版本发现（四源并行取最新，各自带超时容错）：
+//   A. jsDelivr 列表 API（国内可达，列出全部 tag）
+//   B. @main/dist/latest.json（主分支最新清单，发版后秒级可见）
+//   C. @latest/dist/latest.json（jsDelivr tag 兜底清单）
+//   D. GitHub Releases API（实时且含 Release Notes，2.5s 超时防墙卡顿）
 function fetchLatestInfo(cb){
-  var bestVer='',bestSha='',pend=3,done=false;
+  var bestVer='',bestSha='',bestSize=0,bestNotes='',anyOk=false,pend=4,done=false;
   function report(){
     pend--;
     if(pend>0||done)return;
     done=true;
-    if(!bestVer||!semverGt(bestVer,VERSION_STR)){cb({found:false,upToDate:true,ver:VERSION_STR});return;}
-    if(bestSha){cb({found:true,ver:bestVer,sha256:bestSha});return;}
-    // 版本已知但无校验值 → 补取
-    fetch(CDN+'v'+bestVer+'/dist/firmware-'+bestVer+'.bin.sha256',{cache:'no-store'})
-      .then(function(r){return r.ok?r.text():null;})
-      .then(function(t){
-        if(!t||t.length<64){cb({found:false,err:'新版本校验值缺失'});return;}
-        cb({found:true,ver:bestVer,sha256:t.trim().split(/\s+/)[0]});
-      })
-      .catch(function(){cb({found:false,err:'校验值获取失败'});});
+    if(!anyOk){cb({found:false,err:'无法连接更新服务器（请确认手机/电脑可上网）'});return;}
+    if(!bestVer||!semverGt(bestVer,VERSION_STR)){cb({found:false,upToDate:true,ver:bestVer||VERSION_STR});return;}
+    if(bestSha){cb({found:true,ver:bestVer,sha256:bestSha,size:bestSize,notes:bestNotes});return;}
+    // 版本已知但校验值缺失 → 多镜像补取 .sha256
+    fetchShaFromMirrors(bestVer,0).then(function(sha){
+      if(!sha){cb({found:false,err:'新版本 v'+bestVer+' 校验文件暂未同步，请稍后重试'});return;}
+      cb({found:true,ver:bestVer,sha256:sha,size:bestSize,notes:bestNotes});
+    });
   }
-  function offer(v,sha){
-    v=String(v||'');
+  function offer(v,sha,size,notes){
+    v=String(v||'').replace(/^v/,'').trim();
     if(!/^\d+\.\d+\.\d+$/.test(v))return;
-    if(!bestVer||semverGt(v,bestVer)){bestVer=v;bestSha=sha||'';}
+    sha=String(sha||'').trim().toLowerCase();
+    if(sha&&!/^[0-9a-f]{64}$/.test(sha))sha='';
+    size=parseInt(size||'0',10)||0;
+    if(!bestVer||semverGt(v,bestVer)){
+      bestVer=v;bestSha=sha;bestSize=size;bestNotes=notes||'';
+    }else if(v===bestVer){
+      if(!bestSha&&sha)bestSha=sha;
+      if(!bestSize&&size)bestSize=size;
+      if(!bestNotes&&notes)bestNotes=notes;
+    }
   }
-  // A. 列表 API
-  fetch('https://data.jsdelivr.com/v1/packages/gh/S0DX/esp8266-powerstrip?t='+Date.now(),{cache:'no-store'})
+  // A. jsDelivr tag 列表
+  fetchWithTimeout('https://data.jsdelivr.com/v1/packages/gh/'+UPD_REPO+'?t='+Date.now(),{cache:'no-store'},3500)
     .then(function(r){if(!r.ok)throw 0;return r.json();})
     .then(function(d){
+      anyOk=true;
       var vs=(d&&d.versions)||[];
       var mx='';
-      for(var i=0;i<vs.length;i++){var v=String(vs[i].version||'');if(/^\d+\.\d+\.\d+$/.test(v)&&(!mx||semverGt(v,mx)))mx=v;}
+      for(var i=0;i<vs.length;i++){var v=String(vs[i].version||'').replace(/^v/,'');if(/^\d+\.\d+\.\d+$/.test(v)&&(!mx||semverGt(v,mx)))mx=v;}
       frontLog('SRC list='+mx);
-      offer(mx,'');
+      offer(mx,'',0,'');
     })
     .catch(function(){frontLog('SRC list fail');})
     .then(report);
-  // B. @latest/latest.json
-  fetch(CDN+'latest/dist/latest.json',{cache:'no-store'})
+  // B. @main/dist/latest.json（多 CDN 边缘实时性最高）
+  fetchWithTimeout(CDN_MIRRORS[0]+'main/dist/latest.json?t='+Date.now(),{cache:'no-store'},3500)
     .then(function(r){if(!r.ok)throw 0;return r.json();})
     .then(function(j){
-      frontLog('SRC json='+String(j.v||''));
-      offer(j.v,j.sha256||'');
+      anyOk=true;
+      frontLog('SRC main='+String(j.v||''));
+      offer(j.v,j.sha256,j.size,j.notes||'');
     })
-    .catch(function(){frontLog('SRC json fail');})
+    .catch(function(){frontLog('SRC main fail');})
     .then(report);
-  // C. GitHub API（2.5s 超时，被墙时快速放弃）
-  (function(){
-    var ctrl=null,to=null;
-    try{
-      if(window.AbortController){ctrl=new AbortController();to=setTimeout(function(){try{ctrl.abort();}catch(e){}},2500);}
-    }catch(e){}
-    fetch('https://api.github.com/repos/S0DX/esp8266-powerstrip/releases/latest',
-          {cache:'no-store',signal:ctrl?ctrl.signal:undefined})
-      .then(function(r){if(!r.ok)throw 0;return r.json();})
-      .then(function(rel){
-        var tag=String(rel.tag_name||'').replace(/^v/,'');
-        var sha='';
-        if(rel.assets){for(var i=0;i<rel.assets.length;i++){
-          if(/\.bin$/.test(rel.assets[i].name))sha=String(rel.assets[i].digest||'').replace(/^sha256:/,'');
-        }}
-        frontLog('SRC gh='+tag);
-        offer(tag,sha);
-      })
-      .catch(function(){frontLog('SRC gh fail/timeout');})
-      .then(function(){if(to)clearTimeout(to);report();});
-  })();
-}
-function checkLatestJson(cb){
-  fetch(CDN+'latest/dist/latest.json',{cache:'no-store'})
-    .then(function(r){if(!r.ok)throw new Error('latest http '+r.status);return r.json();})
+  // C. fastly @latest/dist/latest.json（备选边缘节点）
+  fetchWithTimeout(CDN_MIRRORS[1]+'latest/dist/latest.json?t='+Date.now(),{cache:'no-store'},3500)
+    .then(function(r){if(!r.ok)throw 0;return r.json();})
     .then(function(j){
-      var v=String(j.v||'');
-      if(!/^\d+\.\d+\.\d+$/.test(v))throw new Error('bad latest.json');
-      frontLog('LATEST json='+v);
-      if(!semverGt(v,VERSION_STR)){cb({found:false,upToDate:true,ver:v});return;}
-      if(!j.sha256){cb({found:false,err:'新版本校验值缺失'});return;}
-      cb({found:true,ver:v,sha256:j.sha256});
+      anyOk=true;
+      frontLog('SRC fastly='+String(j.v||''));
+      offer(j.v,j.sha256,j.size,j.notes||'');
     })
-    .catch(function(e){frontLog('LATEST json fail '+((e&&e.message)||'net'));cb({found:false,err:null,upToDate:true,ver:VERSION_STR});});
+    .catch(function(){frontLog('SRC fastly fail');})
+    .then(report);
+  // D. GitHub Releases API（2.5s 超时快速兜底）
+  fetchWithTimeout('https://api.github.com/repos/'+UPD_REPO+'/releases/latest',{cache:'no-store'},2500)
+    .then(function(r){if(!r.ok)throw 0;return r.json();})
+    .then(function(rel){
+      anyOk=true;
+      var tag=String(rel.tag_name||'').replace(/^v/,'');
+      var sha='',sz=0;
+      if(rel.assets){for(var i=0;i<rel.assets.length;i++){
+        if(/\.bin$/.test(rel.assets[i].name)){
+          sha=String(rel.assets[i].digest||'').replace(/^sha256:/,'');
+          sz=rel.assets[i].size||0;
+        }
+      }}
+      frontLog('SRC gh='+tag);
+      offer(tag,sha,sz,rel.body||'');
+    })
+    .catch(function(){frontLog('SRC gh fail/timeout');})
+    .then(report);
 }
 
-// 一键升级：探测（jsDelivr，国内可达）→ 下载 → SHA-256 校验 → 上传
+// 一键升级：多镜像下载 → ESP8266 魔数 & SHA-256 & 可用空间校验 → POST /update → 自动轮询重连
 var _upgrading=false;
 function autoUpgradeFull(){
   if(_upgrading)return;
+  var verInfo=_latestUpd&&_latestUpd.found?('目标版本：<b>v'+_latestUpd.ver+'</b>'+( _latestUpd.size?('（约 '+Math.round(_latestUpd.size/1024)+'KB）'):'' )):'自动拉取最新正式版固件';
   showConfirm('在线升级固件',
-    '<div style="line-height:2">'+
-    '<div>① 下载新固件（约 460KB）</div>'+
-    '<div>② SHA-256 完整性校验</div>'+
-    '<div>③ 上传到设备并自动重启</div></div>'+
-    '<div style="margin-top:12px;background:#fff7e6;border-radius:10px;padding:10px 12px;font-size:12px;color:#b26a00">全程约 1–2 分钟，期间请勿断电</div>',
+    '<div style="line-height:1.9">'+
+    '<div>'+verInfo+'</div>'+
+    '<div>① 多镜像高速下载固件</div>'+
+    '<div>② ESP8266 固件头 + SHA-256 完整性校验</div>'+
+    '<div>③ 刷写到设备并自动重启验证</div></div>'+
+    '<div style="margin-top:12px;background:#fff7e6;border-radius:10px;padding:10px 12px;font-size:12px;color:#b26a00">全程约 1 分钟，刷写期间请勿断电或关闭页面</div>',
     '开始升级', startUpgradeFlow);
 }
 function startUpgradeFlow(){
@@ -1510,22 +1646,32 @@ function startUpgradeFlow(){
   prog.style.display='block';bar.style.width='0%';
   var ua=(navigator.userAgent||'').substring(0,60);
   frontLog('UPG start ver='+VERSION_STR+' ua='+ua);
-  msg.textContent='查询最新版本…';
-  fetchLatestInfo(function(d){
-    if(!d.found){
+
+  function proceedWith(d){
+    if(!d||!d.found){
       setUpdBtn(false);
-      prog.style.display='none';           // 无更新/失败时收起进度条，避免"空空一条"
+      prog.style.display='none';
       _upgrading=false;
-      frontLog('UPG abort '+(d.err||'up-to-date'));
-      if(d.err)showToast('升级失败：'+d.err);
+      frontLog('UPG abort '+((d&&d.err)||'up-to-date'));
+      if(d&&d.err)showToast('升级失败：'+d.err);
       else showToast('当前已是最新版本 v'+VERSION_STR);
       return;
     }
     var tag=d.ver;
     setUpdBtn(true);
-    msg.textContent='发现 v'+tag+'，下载中…';
-    frontLog('UPG download v'+tag+' begin');
-    downloadAndFlash(CDN+'v'+tag+'/dist/firmware-'+tag+'.bin',tag,d.sha256,0,bar,msg)
+    msg.textContent='检查设备 OTA 空间…';
+    fetchWithTimeout('/api/checkupdate',{cache:'no-store'},4000)
+      .then(function(r){return r.ok?r.json():{};})
+      .catch(function(){return {};})
+      .then(function(devInfo){
+        var freeSpace=devInfo.freeSpace||0;
+        if(freeSpace&&d.size&&d.size>freeSpace){
+          throw new Error('固件超出设备可用空间（'+Math.round(d.size/1024)+'KB > '+Math.round(freeSpace/1024)+'KB）');
+        }
+        msg.textContent='正在下载 v'+tag+'…';
+        frontLog('UPG download v'+tag+' begin');
+        return downloadAndFlash(tag,d.sha256,d.size||0,freeSpace,bar,msg);
+      })
       .catch(function(e){
         var em=e&&e.message?e.message:'unknown';
         prog.style.display='none';
@@ -1533,21 +1679,31 @@ function startUpgradeFlow(){
         _upgrading=false;
         showToast('升级失败：'+em);
       });
-  });
+  }
+
+  if(_latestUpd&&_latestUpd.found&&_latestUpd.sha256&&semverGt(_latestUpd.ver,VERSION_STR)){
+    proceedWith(_latestUpd);
+  }else{
+    msg.textContent='查询最新版本…';
+    fetchLatestInfo(proceedWith);
+  }
 }
-function downloadAndFlash(url,ver,sha,size,bar,msg){
-  frontLog('DL begin '+url.substring(url.indexOf('@')));
-  return fetch(url,{cache:'no-store'}).then(function(res){
+function fetchBlobWithMirrors(ver,size,bar,msg,idx){
+  idx=idx||0;
+  if(idx>=CDN_MIRRORS.length){
+    return Promise.reject(new Error('所有镜像均下载失败，请检查网络连接'));
+  }
+  var url=mirrorPathUrl(CDN_MIRRORS[idx],'v'+ver,'dist/firmware-'+ver+'.bin');
+  frontLog('DL try#'+(idx+1)+' '+CDN_MIRRORS[idx].split('/')[2]);
+  if(idx>0)msg.textContent='切换备用镜像 #'+(idx+1)+' 下载 v'+ver+'…';
+  return fetchWithTimeout(url,{cache:'no-store'},30000).then(function(res){
     frontLog('DL http='+res.status);
-    if(!res.ok)throw new Error('固件 HTTP '+res.status);
+    if(!res.ok)throw new Error('HTTP '+res.status);
     var cl=parseInt(res.headers.get('content-length')||'0',10)||size;
-    // ReadableStream 降级：部分内核（微信 X5/旧 Safari）不支持 res.body
     if(!res.body||!res.body.getReader){
-      frontLog('DL stream-unsupported, fallback blob');
       return res.blob().then(function(b){
         bar.style.width='45%';
         msg.textContent='下载完成 '+Math.round(b.size/1024)+'KB';
-        frontLog('DL fallback done size='+b.size);
         return b;
       });
     }
@@ -1560,27 +1716,41 @@ function downloadAndFlash(url,ver,sha,size,bar,msg){
           return new Blob(chunks,{type:'application/octet-stream'});
         }
         chunks.push(r.value);loaded+=r.value.length;
-        if(cl)bar.style.width=Math.round(loaded/cl*45)+'%';
+        if(cl)bar.style.width=Math.min(45,Math.round(loaded/cl*45))+'%';
         msg.textContent='下载固件 v'+ver+' … '+Math.round(loaded/1024)+'KB';
         return pump();
       });
     }
     return pump();
-  }).then(function(blob){
+  }).catch(function(e){
+    frontLog('DL mirror#'+(idx+1)+' err '+((e&&e.message)||'net'));
+    return fetchBlobWithMirrors(ver,size,bar,msg,idx+1);
+  });
+}
+function downloadAndFlash(ver,sha,size,freeSpace,bar,msg){
+  return fetchBlobWithMirrors(ver,size,bar,msg,0).then(function(blob){
     bar.style.width='50%';
+    if(blob.size<65536)throw new Error('固件体积异常（'+blob.size+'B）');
     if(size&&blob.size!==size)throw new Error('文件大小不符（'+blob.size+'≠'+size+'）');
-    if(!sha)throw new Error('无校验值');
-    msg.textContent='校验 SHA-256 …';
+    if(freeSpace&&blob.size>freeSpace)throw new Error('固件超出设备可用空间');
+    if(!sha)throw new Error('无校验值，拒绝刷写');
+    msg.textContent='校验固件头与 SHA-256 …';
     frontLog('HASH begin size='+blob.size);
     return new Promise(function(resolve,reject){
       var fr=new FileReader();
       fr.onload=function(e){
         try{
-          var hex=sha256Hex(new Uint8Array(e.target.result));
+          var bytes=new Uint8Array(e.target.result);
+          if(bytes[0]!==0xE9){
+            frontLog('BAD MAGIC 0x'+bytes[0].toString(16));
+            reject(new Error('固件格式无效（非 ESP8266 镜像）'));
+            return;
+          }
+          var hex=sha256Hex(bytes);
           frontLog('HASH got='+hex.substring(0,16)+' expect='+sha.substring(0,16));
-          if(hex!==sha){frontLog('HASH MISMATCH');reject(new Error('校验不符，已中止升级'));return;}
+          if(hex!==sha.toLowerCase()){frontLog('HASH MISMATCH');reject(new Error('SHA-256 校验不符，已中止升级'));return;}
           bar.style.width='55%';
-          msg.textContent='校验通过，上传到设备…';
+          msg.textContent='校验通过，推送到设备刷写…';
           frontLog('HASH OK');
           resolve(blob);
         }catch(err){frontLog('HASH ERR '+(err&&err.message?err.message:'e'));reject(err);}
@@ -1589,70 +1759,82 @@ function downloadAndFlash(url,ver,sha,size,bar,msg){
       fr.readAsArrayBuffer(blob);
     });
   }).then(function(blob){
-    if(!blob)return;
-    var fd=new FormData();
-    fd.append('file',blob,'firmware-'+ver+'.bin');
-    var xhr=new XMLHttpRequest();
-    xhr.open('POST','/update',true);
-    xhr.setRequestHeader('Authorization','Basic '+btoa('admin:admin'));
-    frontLog('UP begin');
-    xhr.upload.onprogress=function(e){
-      if(e.lengthComputable){
-        bar.style.width=(55+Math.round(e.loaded/e.total*40))+'%';
-        msg.textContent='上传到设备 '+Math.round(e.loaded/e.total*100)+'%';
-      }
-    };
-    xhr.onload=function(){
-      frontLog('UP http='+xhr.status);
-      if(xhr.status===200||xhr.status===302){
-        bar.style.width='100%';
-        msg.textContent='上传完成，设备写入中并重启…';
-        frontLog('UP OK, reboot wait');
-        pollAfterUpgrade();
-      }else{
-        msg.textContent='上传失败：HTTP '+xhr.status;
-        frontLog('UP FAIL http='+xhr.status);
-      }
-    };
-    xhr.onerror=function(){msg.textContent='上传失败：网络错误';frontLog('UP network-err');};
-    xhr.send(fd);
+    return new Promise(function(resolve,reject){
+      var fd=new FormData();
+      fd.append('file',blob,'firmware-'+ver+'.bin');
+      var xhr=new XMLHttpRequest();
+      xhr.open('POST','/update',true);
+      xhr.timeout=120000;
+      xhr.setRequestHeader('Authorization','Basic '+btoa('admin:admin'));
+      frontLog('UP begin');
+      xhr.upload.onprogress=function(e){
+        if(e.lengthComputable){
+          bar.style.width=(55+Math.round(e.loaded/e.total*40))+'%';
+          msg.textContent='上传刷写中 '+Math.round(e.loaded/e.total*100)+'%';
+        }
+      };
+      xhr.onload=function(){
+        frontLog('UP http='+xhr.status);
+        var j=null;
+        try{j=JSON.parse(xhr.responseText||'');}catch(e){}
+        var failed=(xhr.status!==200&&xhr.status!==302)||(j&&j.ok===false)||String(xhr.responseText||'').indexOf('Update error')>=0;
+        if(!failed){
+          bar.style.width='100%';
+          msg.textContent='刷写成功，等待设备重启上线…';
+          frontLog('UP OK, reboot wait');
+          pollAfterUpgrade(ver);
+          resolve();
+        }else{
+          var errMsg=(j&&j.error)?j.error:('HTTP '+xhr.status);
+          reject(new Error('设备刷写失败：'+errMsg));
+        }
+      };
+      xhr.ontimeout=function(){reject(new Error('上传超时（设备无响应）'));};
+      xhr.onerror=function(){reject(new Error('上传中断：局域网连接失败'));};
+      xhr.send(fd);
+    });
   });
 }
-function pollAfterUpgrade(){
+function pollAfterUpgrade(targetVer){
   var msg=document.getElementById('upgMsg');
+  var prevVer=VERSION_STR;
   var n=0;
   var t=setInterval(function(){
     n++;
-    fetch('/api/status',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
-      if(d.ver!==VERSION_STR){
+    fetchWithTimeout('/api/status',{cache:'no-store'},3000).then(function(r){return r.json()}).then(function(d){
+      if(d.ver && (d.ver===targetVer || d.ver!==prevVer)){
         clearInterval(t);
         VERSION_STR=d.ver;
+        _upgrading=false;
+        _latestUpd=null;
+        try{localStorage.setItem('ps_upd_ver',d.ver);localStorage.setItem('ps_upd_sha','');}catch(e){}
         msg.textContent='升级成功！当前版本 v'+d.ver+'（即将刷新页面加载新界面）';
         setTimeout(function(){location.reload();},1500);
       }else if(n>40){
         clearInterval(t);
-        msg.textContent='设备已上线但版本未变化——刷写可能未生效，请核对固件文件';
+        _upgrading=false;
+        msg.textContent='设备已上线但版本未变化（仍为 v'+d.ver+'），请核对固件版本';
       }
     }).catch(function(){
-      if(n>40){clearInterval(t);msg.textContent='设备长时间未上线，请检查电源与网络';}
+      if(n>40){
+        clearInterval(t);
+        _upgrading=false;
+        msg.textContent='设备长时间未上线，请检查电源与网络后手动刷新';
+      }
     });
   },3000);
 }
 
-// 一键无感升级：jsDelivr 清单 → 下载 bin（CORS 可用）→ SHA-256 校验 → 局域网上传 → 等待重启
-
-
-
-// 一键无感升级：jsDelivr 清单 → 下载 bin（CORS 可用）→ SHA-256 校验 → 局域网上传 → 等待重启
-
 function renderUpdateState(d){
   var row=document.getElementById('updRow'),badge=document.getElementById('updBadge');
-  row.innerHTML='当前版本 v'+VERSION_STR+(d.ok?' · 最新 '+d.lv:'');
-  if(d.av){
-    var lv=document.getElementById('updLv');if(lv)lv.textContent=d.lv;
-    badge.style.display='flex';
-  }else{
-    badge.style.display='none';
+  if(row)row.textContent='当前版本 v'+VERSION_STR+(d.ok&&d.lv?' · 最新 v'+d.lv:'');
+  if(badge){
+    if(d.av){
+      var lv=document.getElementById('updLv');if(lv)lv.textContent='v'+d.lv;
+      badge.style.display='flex';
+    }else{
+      badge.style.display='none';
+    }
   }
 }
 
@@ -2910,59 +3092,58 @@ function showOta(){
 function doOta(){
   var f=document.getElementById('of').files[0];
   if(!f){alert('请选择固件文件');return;}
+  if(f.size<65536){alert('固件文件过小，请检查是否选错文件');return;}
   var p=document.getElementById('op').value;
   if(p!=='admin'){alert('密码错误');return;}
-
-  // 核心改进：升级前先关闭电能检测，释放资源
-  document.getElementById('ost').textContent='准备升级 (正在关闭计量逻辑)...';
-  fetch('/api/meter?a=off').then(function(){
-    startActualOta(f);
-  }).catch(function(){
-    startActualOta(f); // 即使失败也尝试升级
-  });
+  // 服务端 /update 刷写期间已在内存中自动暂停计量与休眠，无需再把 EEPROM 电表开关写关
+  startActualOta(f);
 }
 
 function startActualOta(f){
   document.getElementById('ofm').classList.add('hidden');
   document.getElementById('opg').classList.remove('hidden');
+  document.getElementById('opf').style.width='0%';
+  document.getElementById('ost').textContent='准备上传...';
 
   var fd=new FormData();
-  fd.append('update',f);  // 使用标准 /update 接口
+  fd.append('update',f);
 
   var xhr=new XMLHttpRequest();
-  xhr.open('POST','/update');
+  xhr.open('POST','/update',true);
+  xhr.timeout=120000;
   xhr.setRequestHeader('Authorization', 'Basic ' + btoa('admin:admin'));
   xhr.upload.addEventListener('progress',function(e){
     if(e.lengthComputable){
       var pct=Math.round((e.loaded/e.total)*100);
       document.getElementById('opf').style.width=pct+'%';
-      document.getElementById('ost').textContent='正在上传... '+pct+'%';
+      document.getElementById('ost').textContent='正在上传刷写... '+pct+'%';
     }
   });
 
   xhr.addEventListener('load',function(){
-    if(xhr.status === 200 || xhr.status === 302 || xhr.status === 304){
+    var j=null;
+    try{j=JSON.parse(xhr.responseText||'');}catch(e){}
+    if(xhr.status === 200 && (!j || j.ok !== false)){
+      document.getElementById('opf').style.width='100%';
       document.getElementById('ost').textContent='升级成功！设备正在重启...';
-      // 5秒后刷新页面
-      setTimeout(function(){window.location.reload();},5000);
+      setTimeout(function(){window.location.reload();},6000);
     } else if(xhr.status === 401){
-      document.getElementById('ost').textContent='权限错误 (401)，正在重试...';
-      setTimeout(function(){
-        // 如果是 401，尝试带上默认的 admin:admin Auth 再次请求一次
-        var xhr2 = new XMLHttpRequest();
-        xhr2.open('POST', '/update');
-        xhr2.setRequestHeader('Authorization', 'Basic ' + btoa('admin:admin'));
-        // ... 此处简化处理 ...
-        window.location.href = '/update'; // 或者直接跳转到标准更新页
-      }, 1000);
+      document.getElementById('ost').textContent='鉴权失败 (401)，请核对密码';
+      setTimeout(closeOta,4000);
     } else {
-      document.getElementById('ost').textContent='状态异常: '+xhr.status+' '+xhr.responseText;
+      var err=(j&&j.error)?j.error:(xhr.responseText||('HTTP '+xhr.status));
+      document.getElementById('ost').textContent='刷写失败: '+err;
       setTimeout(closeOta,5000);
     }
   });
 
+  xhr.addEventListener('timeout',function(){
+    document.getElementById('ost').textContent='上传超时：设备无响应，请重试';
+    setTimeout(closeOta,5000);
+  });
+
   xhr.addEventListener('error',function(){
-    document.getElementById('ost').textContent='通信中断：请检查网络或固件大小 (瞬间100%通常是连接被拒绝)';
+    document.getElementById('ost').textContent='通信中断：请检查网络或固件文件是否有效';
     setTimeout(closeOta,5000);
   });
 

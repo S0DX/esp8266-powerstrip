@@ -12,6 +12,8 @@
 #include <include/UdpContext.h>
 #include <ctype.h>
 
+extern "C" IRAM_ATTR void esp_schedule();
+
 static const IPAddress MDNS_ADDR(224, 0, 0, 251);
 static const uint16_t MDNS_PORT = 5353;
 static const IPAddress LLMNR_ADDR(224, 0, 0, 252);
@@ -126,6 +128,8 @@ void MDNSResponder::rebind() {
 #endif
         if (mdns_ctx_->listen(IPAddress(0U), MDNS_PORT)) {
             mdns_ctx_->setMulticastTTL(255);  // RFC 6762 Section 11: 必须为 255
+            // 仅投递轻量化唤醒事件（绝不在 SYS 上下文发包/阻塞），使休眠中的 esp_delay 秒醒应答 mDNS
+            mdns_ctx_->onRx([]() { esp_schedule(); });
         } else {
             DBG_SERIAL_PRINTF("[mDNS] Failed to bind UDP port 5353\n");
             mdns_ctx_->unref();
@@ -143,6 +147,7 @@ void MDNSResponder::rebind() {
 #endif
         if (llmnr_ctx_->listen(IPAddress(0U), LLMNR_PORT)) {
             llmnr_ctx_->setMulticastTTL(1);   // RFC 4795: LLMNR 链路本地 TTL=1
+            llmnr_ctx_->onRx([]() { esp_schedule(); });
         } else {
             DBG_SERIAL_PRINTF("[mDNS] Failed to bind LLMNR UDP port 5355\n");
             llmnr_ctx_->unref();
@@ -457,6 +462,9 @@ void MDNSResponder::handleQuery(UdpContext* ctx, const uint8_t* buf, int len,
     }
 
     if (!wantA && !wantAaaa) return;
+
+    // 命中本机域名查询：提前唤醒 WiFi 到 NONE_SLEEP，确保浏览器紧随其后的 TCP/HTTP 连接零休眠延迟
+    WiFiManager::noteActivity();
 
     // 精确命中日志（限流 1.5s）
     {

@@ -3,6 +3,11 @@
 #include "wifi_mgr.h"
 
 static bool ota_started = false;
+static bool ota_updating = false;
+
+bool OTAManager::isUpdating() {
+    return ota_updating;
+}
 
 void OTAManager::init(const char* hostname, const char* password) {
     String h = WiFiManager::getHostname();
@@ -13,6 +18,8 @@ void OTAManager::init(const char* hostname, const char* password) {
     ArduinoOTA.setPassword(password);
 
     ArduinoOTA.onStart([]() {
+        ota_updating = true;
+        WiFiManager::noteActivity();
         String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
         DBG_SERIAL_PRINTF("[OTA] Start updating %s\n", type.c_str());
         if (WiFi.getMode() & WIFI_AP) {
@@ -23,11 +30,13 @@ void OTAManager::init(const char* hostname, const char* password) {
     });
 
     ArduinoOTA.onEnd([]() {
+        ota_updating = false;
         DBG_SERIAL_PRINTF("\n[OTA] Complete, rebooting...\n");
     });
 
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
         ESP.wdtFeed();
+        WiFiManager::noteActivity();
         static uint8_t last = 0;
         uint8_t pct = (total > 0) ? (progress * 100 / total) : 0;
         if (pct != last) {
@@ -37,6 +46,7 @@ void OTAManager::init(const char* hostname, const char* password) {
     });
 
     ArduinoOTA.onError([](ota_error_t error) {
+        ota_updating = false;
         DBG_SERIAL_PRINTF("\n[OTA] Error[%u]\n", (unsigned)error);
     });
 

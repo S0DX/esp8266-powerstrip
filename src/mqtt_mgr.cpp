@@ -4,6 +4,7 @@
 #include "gpio_mgr.h"
 #include "sy7t609.h"
 #include "energy_mgr.h"
+#include "wifi_mgr.h"
 
 #define EEPROM_MQTT_MAGIC_ADDR   (EEPROM_MQTT_CONFIG_ADDR + 0)
 #define EEPROM_MQTT_ENABLED_ADDR (EEPROM_MQTT_CONFIG_ADDR + 1)
@@ -30,6 +31,8 @@ void MQTTManager::init() {
     // 限制 TCP 与 MQTT 握手超时为 2 秒（默认 15+5=20 秒），避免代理不可达时长时间阻塞主循环/看门狗
     wifiClient_.setTimeout(2000);
     client_.setSocketTimeout(2);
+    // 心跳周期 60 秒（默认 15 秒），显著减少空闲射频发射唤醒次数
+    client_.setKeepAlive(60);
     client_.setCallback(onMessage);
 }
 
@@ -154,6 +157,7 @@ void MQTTManager::connect() {
 }
 
 void MQTTManager::onMessage(char* topic, byte* payload, unsigned int length) {
+    WiFiManager::noteActivity();
     String msg = "";
     for (unsigned int i = 0; i < length; i++) {
         msg += (char)payload[i];
@@ -206,9 +210,18 @@ void MQTTManager::handle() {
                 mqtt_publish_pending_ = false;
                 last_publish_time_ = millis();
                 publishStatus();
-            } else if (millis() - last_publish_time_ > 15000) {
-                last_publish_time_ = millis();
-                publishStatus();
+            } else {
+                // 极致省电且继电器全关空闲时放宽定期上报至 60s（任何继电器状态变化仍即时上报）
+                unsigned long pubInterval = 15000UL;
+                if (!GPIOManager::getRelayMaster() && !GPIOManager::getRelaySlave() &&
+                    !WiFiManager::isRecentlyActive() &&
+                    WiFiManager::getPowerMode() == WiFiManager::PWR_ULTRA) {
+                    pubInterval = 60000UL;
+                }
+                if (millis() - last_publish_time_ > pubInterval) {
+                    last_publish_time_ = millis();
+                    publishStatus();
+                }
             }
         }
     }

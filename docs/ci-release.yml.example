@@ -1,41 +1,189 @@
-name: Release
+name: Release Firmware
 
-# 推送 v* tag 即自动构建并发布 Release：
-#   git tag v5.9.7 && git push origin v5.9.7
-# 之后手机端「一键升级」即可无线更新。换电脑无需安装任何构建环境。
+# 支持两种发布方式：
+# 1) 【推荐】GitHub 页面 Actions -> Release Firmware -> Run workflow，输入版本号（如 5.10.25）
+#    自动完成：改 VERSION -> 干净编译 -> 魔数/版本号校验 -> 写入 dist/ 并提交打 tag -> 发布 Release -> 刷新 jsDelivr 缓存
+# 2) 本地运行 `python scripts/release.py 5.10.25` 或推送 `v*` tag：
+#    自动校验并补齐 GitHub Release 附件与 jsDelivr 缓存刷新
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（格式 x.y.z，例如 5.10.25）'
+        required: true
+        type: string
+      notes:
+        description: '本次更新说明（选填，将写入 Release 与 latest.json）'
+        required: false
+        default: ''
+        type: string
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - name: Determine release version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version format: $VER (expected x.y.z)" >&2
+            exit 1
+          fi
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VER (tag v$VER)"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      - name: Check existing dist artifacts (tag mode)
+        id: precheck
+        shell: bash
+        run: |
+          BIN="dist/firmware-${{ steps.ver.outputs.ver }}.bin"
+          SHA="dist/firmware-${{ steps.ver.outputs.ver }}.bin.sha256"
+          if [ "${{ github.event_name }}" = "push" ] && [ -f "$BIN" ] && [ -f "$SHA" ]; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "Found prebuilt artifacts in tag commit: $BIN"
+          else
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update version in config.h and README.md (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        shell: python
+        env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          import os, pathlib, re
+          ver = os.environ['REL_VER']
+          cfg = pathlib.Path('src/config.h')
+          s = cfg.read_text(encoding='utf-8')
+          ns = re.sub(r'#define VERSION "[^"]+"', f'#define VERSION "{ver}"', s, count=1)
+          cfg.write_text(ns, encoding='utf-8')
+          readme = pathlib.Path('README.md')
+          if readme.exists():
+              rs = readme.read_text(encoding='utf-8')
+              rs = re.sub(r'(ESP8266 Smart Power Strip Firmware · v)\d+\.\d+\.\d+', r'\g<1>' + ver, rs, count=1)
+              rs = re.sub(r'(badge/version-)\d+\.\d+\.\d+(-007aff)', r'\g<1>' + ver + r'\g<2>', rs, count=1)
+              readme.write_text(rs, encoding='utf-8')
+          print(f'Updated VERSION -> {ver}')
+
       - name: Install PlatformIO
+        if: steps.precheck.outputs.reuse != 'true'
         run: pip install platformio
 
-      - name: Build firmware
-        run: pio run -e esp12e
-
-      - name: Collect firmware
+      - name: Clean build firmware
+        if: steps.precheck.outputs.reuse != 'true'
         run: |
-          mkdir -p dist
-          cp .pio/build/esp12e/firmware.bin "dist/firmware-${GITHUB_REF_NAME#v}.bin"
-          sha256sum "dist/firmware-${GITHUB_REF_NAME#v}.bin"
+          pio run -e esp12e -t clean
+          pio run -e esp12e
 
-      - name: Publish Release
+      - name: Package & verify firmware artifacts
+        id: pkg
+        shell: python
+        env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
+          REL_NOTES: ${{ inputs.notes }}
+          REUSE: ${{ steps.precheck.outputs.reuse }}
+        run: |
+          import hashlib, json, os, pathlib, sys
+          ver = os.environ['REL_VER']
+          notes = os.environ.get('REL_NOTES', '').strip()
+          reuse = os.environ.get('REUSE') == 'true'
+          dist = pathlib.Path('dist')
+          dist.mkdir(exist_ok=True)
+          bin_name = f'firmware-{ver}.bin'
+          bin_path = dist / bin_name
+          sha_path = dist / f'{bin_name}.sha256'
+
+          if not reuse:
+              src_bin = pathlib.Path('.pio/build/esp12e/firmware.bin')
+              if not src_bin.exists():
+                  sys.exit('Missing compiled firmware: .pio/build/esp12e/firmware.bin')
+              bin_path.write_bytes(src_bin.read_bytes())
+
+          data = bin_path.read_bytes()
+          if len(data) < 65536:
+              sys.exit(f'Firmware too small: {len(data)} bytes')
+          if data[0] != 0xE9:
+              sys.exit(f'Invalid ESP8266 magic byte: 0x{data[0]:02X}')
+          if ver.encode('ascii') not in data:
+              sys.exit(f'Compiled firmware does not contain VERSION string "{ver}"!')
+
+          sha = hashlib.sha256(data).hexdigest()
+          sha_path.write_text(f'{sha}  {bin_name}\n', encoding='utf-8')
+          manifest = {'v': ver, 'sha256': sha, 'size': len(data)}
+          if notes:
+              manifest['notes'] = notes
+          (dist / 'latest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f'sha={sha}\n')
+              f.write(f'size={len(data)}\n')
+              f.write(f'bin={bin_path.as_posix()}\n')
+              f.write(f'shafile={sha_path.as_posix()}\n')
+          print(f'Verified {bin_path}: {len(data)} bytes, magic=0xE9, sha256={sha}')
+
+      - name: Commit dist & push tag (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/config.h src/index_html_gz.h README.md \
+            "dist/firmware-${{ steps.ver.outputs.ver }}.bin" \
+            "dist/firmware-${{ steps.ver.outputs.ver }}.bin.sha256" \
+            dist/latest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "release: ${{ steps.ver.outputs.tag }}"
+          fi
+          git tag -f "${{ steps.ver.outputs.tag }}"
+          git push origin HEAD:main "${{ steps.ver.outputs.tag }}"
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.bin
-          generate_release_notes: true
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
+          body: |
+            ## ${{ steps.ver.outputs.tag }}
+
+            ${{ inputs.notes != '' && inputs.notes || '- 在线固件发布（支持设备端网页「固件更新 → 一键升级」）' }}
+
+            ## 校验信息
+            | 文件 | 大小 | SHA-256 |
+            |------|------|---------|
+            | `firmware-${{ steps.ver.outputs.ver }}.bin` | `${{ steps.pkg.outputs.size }}` bytes | `${{ steps.pkg.outputs.sha }}` |
+          files: |
+            ${{ steps.pkg.outputs.bin }}
+            ${{ steps.pkg.outputs.shafile }}
+            dist/latest.json
           fail_on_unmatched_files: true
+
+      - name: Purge jsDelivr CDN cache
+        shell: bash
+        run: |
+          curl -fsSL "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/dist/latest.json" || true
+          curl -fsSL "https://purge.jsdelivr.net/gh/${{ github.repository }}@latest/dist/latest.json" || true
+          echo "jsDelivr purge requested"

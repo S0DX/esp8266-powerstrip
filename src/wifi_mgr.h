@@ -47,11 +47,23 @@ public:
     static bool isTxPowerBoosted();
 
 public:
-    // Web/MQTT 等活动时调用：活跃期内保持 NONE_SLEEP（页面响应快、mDNS 可用），
-    // 空闲超时后自动进入 MODEM_SLEEP 省电降温
+    enum PowerMode {
+        PWR_PERFORMANCE = 0,  // 常醒模式（NONE_SLEEP，零唤醒延迟）
+        PWR_BALANCED    = 1,  // 均衡省电（自动关 AP + Modem-sleep MIN_SLEEP_T + 动态主循环）
+        PWR_ULTRA       = 2   // 极致省电（纯 STA + 自动 Light-sleep + 中断秒醒 + 空闲降频）
+    };
+
+    // Web/MQTT/mDNS/按键等活动时调用：立即唤醒回 NONE_SLEEP，活跃期结束后再自动进入休眠
     static void noteActivity();
     static unsigned long idleSeconds();
-    // 保持局域网域名常醒（mDNS 随时可用，代价是 WiFi 不休眠）
+    static bool isRecentlyActive();
+    static bool isAPActive();
+    // 省电档位控制（0=常醒, 1=均衡, 2=极致）
+    static PowerMode getPowerMode();
+    static void setPowerMode(PowerMode mode);
+    // 根据当前实际休眠状态返回主循环推荐休眠步长（1ms / 20ms / 100ms）
+    static unsigned long recommendedLoopDelayMs();
+    // 保持局域网域名常醒（向后兼容接口：映射到 PWR_PERFORMANCE / PWR_BALANCED）
     static bool isMdnsAlways();
     static void setMdnsAlways(bool enabled);
 
@@ -71,7 +83,8 @@ private:
     static unsigned long last_rssi_check_;
     static unsigned long last_idle_retry_;
     static unsigned long last_activity_ms_;
-    static bool mdns_always_;   // 最近一次 Web/MQTT 活动时间（自适应休眠）
+    static bool mdns_always_;
+    static PowerMode power_mode_;
     static WiFiSleepType current_sleep_mode_;
     // P1: 动态功率提升状态
     static float current_tx_power_;        // 当前实际发射功率

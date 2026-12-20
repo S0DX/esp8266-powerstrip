@@ -9,6 +9,8 @@ class SY7T609 {
 public:
     static void init();
     static void handle();
+    // 非阻塞状态机是否正在等待 UART0 寄存器响应帧（用于主循环避免在等待期内进入长休眠）
+    static bool isBusy();
 
     static bool isReady();
     static float getVoltage();

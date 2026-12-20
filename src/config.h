@@ -1,7 +1,7 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-#define VERSION "5.10.24"
+#define VERSION "5.10.25"
 
 // GPIO 分配（根据 cmpower 原理图）
 #define BUTTON_PIN              4       // 按钮
@@ -34,7 +34,8 @@
 #define EEPROM_BUTTON_AUTO_TIMER_ADDR 511
 // 24h 循环触发上电后的拔除检测宽限期：期间空载不关，留时间给负载启动
 #define CYCLE_PLUG_GRACE_MS  (10UL * 1000UL)         // 10 秒
-#define EEPROM_MDNS_ALWAYS_ADDR 144  // 1 byte: 1/0xFF=保持局域网域名常醒, 0=允许省电休眠（原 219 与 WIFIDETECT_TARGET 冲突已迁移）
+#define EEPROM_MDNS_ALWAYS_ADDR 144  // 1 byte: 1=常醒模式, 0=允许休眠（与 POWER_MODE 同步兼容）
+#define EEPROM_POWER_MODE_ADDR  146  // 1 byte: 0=常醒(NONE_SLEEP), 1=均衡(Modem-sleep), 2=极致(Light-sleep)
 #define EEPROM_BUTTON_DETECT_ADDR 254
 
 // 倒计时定时器 EEPROM（原定义于 gpio_mgr.cpp，统一迁移到此处）

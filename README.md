@@ -2,7 +2,7 @@
 
 # 🔌 智能插排固件
 
-### ESP8266 Smart Power Strip Firmware · v5.10.24
+### ESP8266 Smart Power Strip Firmware · v5.10.25
 
 <img src="docs/screenshots/banner.svg" alt="Smart Power Strip Banner" width="640"/>
 
@@ -12,7 +12,7 @@
 
 **基于 ESP8266 (ESP-12E/F) 的智能插排固件** · 远程控制 / 电能计量 / 人来上电 / 计费供电 / Captive Portal
 
-[![Version](https://img.shields.io/badge/version-5.8.1-007aff?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-5.10.25-007aff?style=flat-square)](#)
 [![Platform](https://img.shields.io/badge/platform-ESP8266-34c759?style=flat-square)](#)
 [![Language](https://img.shields.io/badge/language-C%2B%2B-orange?style=flat-square)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#)
@@ -30,9 +30,10 @@
 | 📱 **跨平台门户** | Captive Portal 支持 iOS / Android / Windows / macOS 自动弹窗 |
 | 👋 **人来上电** | 检测指定 WiFi 设备信号自动通电，离开自动断电 |
 | 💰 **计费供电** | 按电量/金额/时长三种模式，内置电价设置 |
-| 📊 **电能可视化** | 实时 V/A/W/PF + 7 日柱状图 + 月度对比 |
+| 📊 **电能可视化** | 实时 V/A/W/PF + 24h 逐小时 + 7 日柱状图 + 月度对比 |
+| 🔋 **三档功耗优化** | 常醒 / 均衡 (Modem-sleep) / 极致 (Light-sleep) 可选，按键与 mDNS 中断秒醒，芯片空闲低至 ~3–8 mA |
 | 🔄 **OTA 升级** | 支持 Arduino OTA / Web OTA 双通道，无需 USB |
-| 🏠 **mDNS 域名** | 局域网 `power.local` 直达，免记 IP |
+| 🏠 **mDNS / LLMNR** | 自研 RFC 6762/4795 应答器，STA 与 AP 双模支持 `power.local` / `power` 直达 |
 
 ---
 
@@ -83,27 +84,36 @@
   - 按键检测（锁定模式下物理按键触发单次扫描）
 - **MQTT 集成**：支持接入 Home Assistant 等智能家居平台
 
-### 功耗优化（v5.10）
-- **自适应 WiFi 休眠**：空闲 5 分钟自动进入 `MODEM_SLEEP`（约省 50mA、芯片降温 5-8°C），有 Web 活动立即唤醒
-- **页面轮询自适应**：页面切走/锁屏即停止轮询，挂屏无操作降频到 10 秒，回到页面立即刷新
-- **保持局域网域名常醒**（更多设置可开关）：开启后 WiFi 不休眠，`power.local` 随时可解析，代价是回到满功耗
-- **功耗状态可查**：`/api/pwr` 返回当前休眠模式与空闲秒数，页面更多设置内显示实时状态
+### 功耗优化（三档省电架构）
+- **三档可选省电模式**（更多设置 →「功耗优化」卡片实时切换，持久化至 EEPROM 地址 `146`）：
+
+  | 档位 | WiFi 休眠策略 | SoftAP 管理 | 主循环空闲节拍 | 继电器全关空闲计量 | ESP8266 预估空闲电流 |
+  |------|---------------|-------------|----------------|--------------------|----------------------|
+  | **常醒 (`0`)** | `WIFI_NONE_SLEEP`（永不休眠） | 由「自动关闭 AP」开关手动控制 | `1 ms` | `1 s` | ~70–80 mA |
+  | **均衡 (`1` · 默认)** | 纯 STA 空闲 60s 后进入 `WIFI_MODEM_SLEEP`（`MIN_SLEEP_T`） | STA 稳定联网 120s 且无 AP 客户端时自动关闭热点，**断网立即恢复** | `esp_delay(20)` | `3 s`（继电器一开即回 `1 s`） | ~18–25 mA |
+  | **极致 (`2`)** | 纯 STA 空闲 30s 后进入 `WIFI_LIGHT_SLEEP`（`MIN_SLEEP_T`） | STA 稳定联网 60s 且无 AP 客户端时自动关闭热点，**断网立即恢复** | `esp_delay(100)` | `5 s`（继电器一开即回 `1 s`） | ~3–8 mA（单芯片逼近 1/10） |
+
+- **中断亚毫秒唤醒与 mDNS 预热**：
+  - 物理按键（GPIO4）挂接 `IRAM_ATTR` 边沿中断并调用 `esp_schedule()`，即使在 `Light-sleep` 休眠下短按、200ms 双按与 20s 长按也零延迟响应；
+  - UDP 5353/5355 收包钩子仅触发轻量 `esp_schedule()` 唤醒主循环（绝不在 lwIP SYS 上下文阻塞），命中 `power.local` 查询后立即提前切回 `WIFI_NONE_SLEEP`，确保浏览器紧随其后的 HTTP 连接流畅无卡顿；
+  - Web 交互、WiFi 扫描、SY7T609 串口等待、继电器 10ms 使能脉冲与 OTA 升级期间自动抑制休眠。
+- **发射功率与外设自适应**：按 RSSI 滞回动态调节发射功率（4 / 8 / 12–14 dBm），`boostTxPower()` 超时后立即回落至 RSSI 适配档位；MQTT 心跳放宽至 60s，极致档位继电器全关空闲时定期上报降频至 60s（任何继电器状态变化仍即时上报）。
+- **页面轮询自适应**：页面切走/锁屏即停止轮询，挂屏无操作降频到 10 秒，回到页面立即刷新。
+- **无感状态诊断**：页面实时显示当前休眠态（常醒 / Modem-sleep / Light-sleep）、热点状态与实时发射功率；`/api/pwr` 不重置空闲计时，可直接用于外部脚本观测真实休眠状态。
 
 ### 网络功能
-- **名字解析（v5.8.1 重写）**：自研轻量 responder 替换 core MDNS，同时支持 AP 模式与局域网访问
-  - **mDNS**（`http://power.local/`）：STA 与 AP 双接口各自监听 5353 组播，按查询来源接口回对应 A 记录；标准查询组播+单播双发应答
-  - **LLMNR**（`http://power/`，Windows 原生）：224.0.0.252:5355 应答单标签名——Windows 无 Bonjour 时对 `.local` 多标签解析不可靠，用这个最稳
-  - AP_STA 双模下按查询来源网段过滤，避免两个接口的响应竞速导致解析到不可路由的 AP IP
-  - responder 运行期间 WiFi 强制 NONE_SLEEP（modem sleep 会丢 5353/5355 组播查询包）
-  - AP 直连模式下 `power.local` / `power` 同样可用（此前 core MDNS 在 AP 模式完全不可用）
-  - **严格客户端兼容（v5.10）**：补齐 AAAA 查询的规范空应答（Android 解析器先问 IPv6，无应答会直接判解析失败）、QTYPE/QCLASS 原值回显、多问题报文与完整问题区回显
-  - **注**：Android 浏览器普遍不发起 mDNS 查询，`power.local` 在安卓上通常仍不可用，请用设备 IP（页面上点按 IP 可一键复制）或路由器本地 DNS
-- **mDNS 域名**：默认 `power`（即 `power.local`），支持自定义（设置中修改后自动重启 responder）
-- **Captive Portal**：跨平台门户弹出（v5.0 新增 Android `/generate_204`、Windows `/connecttest.txt` 探测端点）
+- **名字解析（RFC 6762 mDNS + RFC 4795 LLMNR 重写）**：自研轻量 `MDNSResponder` 完全替代 Core `ESP8266mDNS`（`ArduinoOTA.begin(false)` 禁止 Core `LEAmDNS` 启动，根除 UDP 5353 抢占与 SYS 上下文 `sendTimeout()` 导致的 Hardware Watchdog 重启）：
+  - **单 Socket 多接口监听**：mDNS（`0.0.0.0:5353`）与 LLMNR（`0.0.0.0:5355`）各仅使用一个 `UdpContext`（开启 `SOF_REUSEADDR`），遍历所有 UP 状态 `netif` 补齐 `NETIF_FLAG_IGMP` 并加入组播组，彻底解决双 `WiFiUDP` 端口冲突与 SoftAP 收不到组播的问题；
+  - **精确接口路由**：通过 `UdpContext::getInputNetif()` 直接判断查询来源接口并返回对应 IPv4（STA 回 STA IP，SoftAP 回 AP IP），即使路由器网段与 AP 同为 `192.168.4.x` 也不错乱；
+  - **协议完整合规**：支持 RFC 1035 DNS 压缩指针与多问题报文解码；标准 mDNS 响应遵循 RFC 6762（`ID=0`、`QDCOUNT=0`、`IP TTL=255`、`A + NSEC` 否定记录避免 IPv6 AAAA 等待超时、启动/重绑 3 次非阻塞主动通告），Legacy 单播回显单条问题与 `CLASS=0x0001`/`TTL=10s`；LLMNR 遵循 RFC 4795（`Flags=0x8000` 清除 Conflict 位、`CLASS=0x0001`、`TTL=30s`）；
+  - **省电兼容**：`MIN_SLEEP_T` 下每个 DTIM 醒来接收路由器转发的组播，结合 `esp_schedule()` 实现休眠态稳定解析 `http://power.local/` 与 `http://power/`；
+  - **注**：Android 浏览器普遍不发起 mDNS 查询，`power.local` 在安卓上通常仍不可用，请用设备 IP（页面上点按 IP 可一键复制）或路由器本地 DNS。
+- **mDNS / DHCP 主机名**：默认 `power`（即 `power.local`），支持自定义（同步更新 `WiFi.hostname()` 与 `MDNSResponder`）
+- **Captive Portal**：跨平台门户弹出（v5.0 新增 Android `/generate_204`、Windows `/connecttest.txt` 探测端点；`onNotFound` 仅对 SoftAP 接口来源做重定向，避免局域网访问 `/favicon.ico` 误跳 `192.168.4.1`）
 - **页面 gzip 交付**（v5.2）：Web 页面预压缩为 gzip，Flash 占用降低约 8%，AP 直连首屏加载提速 3-4 倍
-- **AP + STA 双模式**：配置时不断开连接
+- **AP + STA 双模式**：配网时不断开连接，STA 掉线自动恢复 AP 并周期重试重连路由器
 - **Web OTA 升级**：支持网页上传固件升级
-- **远程崩溃取证**（v5.3）：崩溃寄存器现场自动存 RTC，`/api/crashdump` 读取——设备装在墙上不用拆机也能定位崩溃，见「踩坑实录」
+- **远程崩溃取证**（v5.3）：崩溃寄存器现场自动存 RTC（带 4 字节对齐与 DRAM 边界防护，避免二次异常），`/api/crashdump` 读取——设备装在墙上不用拆机也能定位崩溃，见「踩坑实录」
 - **加载动画超时保护**（v5.0）：fetch 5 秒超时 + 3 秒保底重试，避免页面卡在加载状态
 
 ### 其他
@@ -168,15 +178,28 @@ pio run -e esp12e -t upload
 pio run -e esp12e-ota -t upload --upload-port 192.168.1.100
 ```
 
-#### Web OTA（推荐）
+#### 在线一键升级与 Web OTA（推荐）
 
-Web OTA 适合无命令行环境（如手机、临时电脑），操作步骤：
+固件内置**全链路在线更新**（因 ESP8266 空闲 RAM 无法直接建立外部 TLS，由浏览器从多镜像下载并校验后推送至设备 `/update`）：
 
-1. 设备连接 WiFi 后，访问 `http://power.local/` 或设备 IP
-2. 进入"更多设置"页面，滚动到底部找到 **Web 固件升级** 卡片
-3. 点击"选择固件"按钮，选取 `.pio/build/esp12e/firmware.bin` 文件
-4. 点击"开始升级"，等待 1-2 分钟完成（期间切勿断电）
-5. 升级完成后设备自动重启，新版本生效
+1. **自动检测与一键在线升级**：
+   - 打开 `http://power.local/` 或设备 IP，页面每 30 分钟静默检测新版本；
+   - 进入「更多设置 → **固件更新**」卡片，点击「检查更新」并发起「一键升级」；
+   - 浏览器自动完成：**四源并行探测**（jsDelivr 列表 / `@main/dist/latest.json` / fastly `@latest` / GitHub Releases API）→ **四镜像自动容错下载**（`cdn.jsdelivr` / `fastly.jsdelivr` / `gcore.jsdelivr` / `raw.githubusercontent`）→ **ESP8266 魔数 (`0xE9`) + SHA-256 + 设备可用空间校验** → **推送至加固 `/update` 刷写并自动重启验证**。
+2. **手动上传 `.bin`**：点击卡片内「手动固件更新」，选取本地 `.pio/build/esp12e/firmware.bin`，输入密码 `admin` 上传刷写（刷写期间服务端自动暂停休眠/扫描/计量并先刷盘 EEPROM，不会改动用户的电表开关配置）。
+
+#### 发布新版本（供在线更新拉取）
+
+支持**云端一键发版**与**本地脚本发版**两种方式，均会强制校验固件魔数 (`0xE9`) 与编入版本号，并自动生成 `dist/firmware-x.y.z.bin`、`.sha256`、`dist/latest.json` 及刷新 jsDelivr 缓存：
+
+- **方式一：GitHub Actions 云端发版（推荐，无需本地环境）**
+  - 在 GitHub 仓库进入 **Actions → Release Firmware → Run workflow**，输入版本号（如 `5.10.25`）和可选更新说明即可自动编译、提交 `dist/`、打 tag 并发布 Release。
+- **方式二：本地一键发版脚本**
+  ```bash
+  python scripts/release.py 5.10.25 --notes "三档省电与在线更新加固"
+  # 仅本地干净编译、校验并生成 dist/（不提交推送）：
+  python scripts/release.py 5.10.25 --dry-run
+  ```
 
 #### OTA 密码
 
@@ -315,7 +338,7 @@ v5.1 起按"功能性在前、维护性靠后"排序：
 - **24小时循环**：可视化时间轴（见上文）
 - **倒计时关闭**：物理按钮自动倒计时开关
 - **计费供电**：电量/金额/时长阈值关闭，内置电价设置（v5.0 迁入）
-- **功耗优化**：拔除断电功率阈值配置（v5.0 合并自原"拔除断电设置"卡片）
+- **功耗优化**：拔除断电功率阈值、三档省电档位（常醒 / 均衡 / 极致）与实时休眠状态、自动关闭 AP 开关、WiFi 发射功率限制
 - **MQTT 代理**：服务器配置
 - **电量检测卡片**（v5.0 迁入）：自动零点校准（默认自学习，空载约 4 秒完成，消除负功率）；电压/电流手动校准、恢复出厂校准、保存、清零电能（v5.5 起功率始终采用芯片有功功率）
 - **主页卡片排序**：拖拽调整卡片顺序和显示
@@ -361,15 +384,22 @@ GET /api/status
 
 ### 继电器控制
 ```http
-GET /api/relay?m=on&s=on    # 开启双继电器
-GET /api/relay?m=off        # 关闭主继电器
-GET /api/relay?s=off        # 关闭从继电器
+GET /api/relay?w=m    # 翻转主继电器（关闭主继电器时自动连带关闭从继电器）
+GET /api/relay?w=s    # 翻转从继电器（开启从继电器时自动连带开启主继电器）
 ```
 
 ### 定时器
 ```http
-GET /api/timer?enabled=true&duration=2   # 开启2小时倒计时
+GET /api/timer?enabled=true&duration=60  # 开启 60 分钟倒计时
 GET /api/timer?enabled=false             # 关闭倒计时
+```
+
+### 省电档位与功耗状态
+```http
+GET /api/power_mode                      # 查询当前省电档位与休眠状态
+GET /api/power_mode?mode=0               # 0=常醒, 1=均衡(Modem-sleep), 2=极致(Light-sleep)
+GET /api/pwr                             # 无感查询 mode/slp/apon/txp/idle（不打断休眠）
+GET /api/mdnsaw?enabled=true             # 向下兼容：true→常醒(0), false→均衡(1)
 ```
 
 ### 人来上电
@@ -385,27 +415,33 @@ GET /api/wifidetect?onlyMaster=true      # 仅开主继电器
 GET /api/button_detect?enabled=true      # 开启按键检测
 ```
 
-### mDNS 域名
+### 局域网域名（mDNS / DHCP）
 ```http
-GET /api/mdns_hostname?name=mypower      # 设置域名为 mypower.local
+GET  /api/hostname                       # 查询当前域名
+POST /api/hostname                       # JSON {"hostname":"mypower"} 设置为 mypower.local
 ```
 
 ### 其他接口
 | 接口 | 方法 | 说明 |
 |------|------|------|
-| `/api/lock` | GET/POST | 锁定模式 |
-| `/api/latch` | GET | 长通模式：`?enabled=true/false` 开关；开启后主继电器常开，`/api/relay`、`/api/timer`、`/api/billing`、`/api/poweroff`、`/api/wifidetect`、`/api/cycle` 的启用/关闭请求返回 `{"ok":false,"reason":"latch"}` |
-| `/api/cycle` | GET/POST | 24小时循环 |
-| `/api/meter` | GET/POST | 电能监测开关 |
-| `/api/mqtt` | GET/POST | MQTT 配置 |
-| `/api/poweroff` | GET/POST | 拔除断电设置 |
-| `/api/billing` | GET/POST | 计费供电 |
-| `/api/scan` | GET | 扫描 WiFi |
-| `/api/connect` | POST | 连接 WiFi |
-| `/api/history` | GET | 用电历史 |
-| `/api/restart` | POST | 重启设备 |
-| `/api/reset` | POST | 恢复出厂 |
-| `/api/reset_energy` | POST | 清零电量记录 |
+| `/api/lock` | GET | 翻转锁定模式 |
+| `/api/latch` | GET | 长通模式：`?enabled=true/false` 开关；开启后主继电器常开，受限功能返回 `{"ok":false,"reason":"latch"}` |
+| `/api/cycle` | GET | 24小时循环（启用/时段增删改/生效星期 `wd`）|
+| `/api/meter` | GET | 电能监测开关（`?a=on` / `?a=off`）|
+| `/api/meter_calib` | GET | SY7T609 校准（`a=v/i/reset/save/clear`）|
+| `/api/mqtt` | POST | MQTT 配置与开关 |
+| `/api/poweroff` | GET | 拔除断电开关与功率阈值 |
+| `/api/billing` | GET/POST | 计费供电配置与状态；`/api/billing/history` 查账单历史 |
+| `/api/auto_close_ap` | GET/POST | 常醒模式下 STA 联网后自动关 AP 开关 |
+| `/api/wifi_tx_power` | GET/POST | WiFi 最大发射功率限制开关 |
+| `/api/sys_log` | GET/POST | 系统日志开关 |
+| `/api/scan` | GET | 扫描附近 WiFi 网络 |
+| `/api/connect` | POST | 保存并连接 WiFi（`/api/connect_status` 查进度）|
+| `/api/history` | GET | 24h 逐小时 + 7 日用电历史 |
+| `/api/relaylog` | GET | 继电器动作持久化日志（EEPROM 环形 24 条）|
+| `/api/restart` | POST | 刷盘未提交 EEPROM 并重启设备 |
+| `/api/reset` | POST | 恢复出厂设置 |
+| `/api/reset_energy` | POST | 清零电量与计费历史 |
 | `/api/crashdump` | GET | 读取最近一次崩溃的寄存器现场（RTC 保存，见「技术细节 · 踩坑实录」）|
 | `/api/reqlog` | GET | 读取关键请求的设备端进出日志（环形缓冲 64 条，诊断用）|
 
@@ -507,30 +543,34 @@ GET/POST https://<你的统计端点>/hb?v=5.9.13&id=<MAC哈希前16位>&t=<时�
 | `GET /api/time` | 查询时间源状态（不带 `ts` 参数） |
 | `GET /api/status` | 新增 `tstr` / `tsrc` / `tage` 字段，供首页时钟与 24h 循环判断 |
 
-### EEPROM 存储布局（v5.0）
+### EEPROM 存储布局（布局版本 `0x02`）
 
 | 地址 | 字节 | 功能 |
 |------|------|------|
 | 0-31 | 32 | WiFi SSID |
-| 64-95 | 32 | WiFi 密码 |
+| 64-127 | 64 | WiFi 密码 |
 | 128-139 | 12 | 自定义局域网域名 |
-| 140-143 | 4 | 自动关AP / 系统日志 / WiFi功率限制 / 布局版本 |
+| 140-143 | 4 | 自动关 AP (140) / 系统日志 (141) / WiFi 功率限制 (142) / 布局版本 (143) |
+| 144-146 | 3 | 域名常醒兼容位 (144) / SY7T609 校准标志 (145) / **省电档位 (146)** |
 | 195-197 | 3 | 倒计时定时器（分钟格式）|
-| 199-209 | 11 | 锁定/红灯/循环定时器配置 |
+| 199-209 | 11 | 配置魔数 / 锁定 / 倒计时旧址 / 红灯 / 循环定时器配置 |
 | 210-211 | 2 | SY7T609 启用 / Flash 模式 |
-| 212-217 | 6 | 拔除断电 + 计费供电基础配置 |
-| 218-291 | 74 | 人来上电配置（目标/超时/RSSI/单价等）|
-| 292-305 | 14 | 计费供电（起始电量/模式/阈值/时间）|
+| 212-217 | 6 | 拔除断电 (212-213) + 计费供电基础配置 (214-217) |
+| 218-291 | 74 | 人来上电配置（目标/超时/按键检测/RSSI/单价/AP后缀/WiFi魔数等）|
+| 292-305 | 14 | 计费供电（起始电量/模式/阈值/时间/停止原因）|
 | 396-491 | 96 | 人来上电每小时统计 |
 | 504-509 | 6 | 主页卡片排序 |
 | 510-511 | 2 | 卡片可见性 / 按钮自动定时 |
 | 512-551 | 40 | 电量总计 + 7日历史 |
 | 552-567 | 16 | 月度电量（本月/上月/前月）|
-| 568-647 | 80 | 计费历史记录 |
+| 568-647 | 80 | 计费历史记录（8 × 10B）|
 | 648-724 | 77 | MQTT 配置 |
 | 725 | 1 | 计费历史计数 |
-| 726-749 | 24 | 循环时段 V3（6 时段 × 4 字节，v5.1；旧地址 492-503 开机自动迁移）|
-| 750 | 1 | 长通模式（0x4C='L' 表示开启，v5.7；主继电器强制常开）|
+| 726-749 | 24 | 循环时段 V3（6 时段 × 4 字节）|
+| 750 | 1 | 长通模式（`0x4C='L'` 表示开启，主继电器强制常开）|
+| 751-858 | 108 | 24h 逐小时滚动用电统计（v5.9）|
+| 859-860, 862-1005 | 146 | 继电器动作持久化环形日志（24 条 × 6B + 2B 元信息，v5.10）|
+| 1006 | 1 | 24h 循环生效星期位图（bit0=周一…bit6=周日，`0x7F`=全周，v5.10）|
 
 ### 控制逻辑优先级
 
@@ -605,20 +645,26 @@ esp8266-powerstrip/
 ├── src/                      # 源代码
 │   ├── main.cpp             # 主程序
 │   ├── config.h             # 配置定义（EEPROM 地址集中管理）
-│   ├── gpio_mgr.cpp/h       # GPIO/继电器管理
-│   ├── button_mgr.cpp/h     # 按键处理
-│   ├── wifi_mgr.cpp/h       # WiFi 管理（含 mDNS）
+│   ├── gpio_mgr.cpp/h       # GPIO/继电器管理（Ticker 脉冲兜底与延迟提交）
+│   ├── button_mgr.cpp/h     # 物理按键处理（GPIO4 中断唤醒 + 去抖）
+│   ├── wifi_mgr.cpp/h       # WiFi 管理与三档省电休眠调度
+│   ├── mdns_responder.cpp/h # 自研 RFC 6762 mDNS + RFC 4795 LLMNR 应答器
+│   ├── time_mgr.cpp/h       # 时间同步仲裁（NTP 优先 / 浏览器校正）
+│   ├── relay_log.cpp/h      # 继电器动作持久化环形日志
 │   ├── index.html           # Web 页面源文件（可直接编辑）
 │   ├── index_html_gz.h      # 页面 gzip 数组（构建时自动生成，勿手改）
 │   ├── web_config.cpp/h     # Web 服务器（含 Captive Portal）
-│   ├── sy7t609.cpp/h        # 电能芯片驱动（状态机非阻塞读取）
+│   ├── sy7t609.cpp/h        # 电能芯片驱动（状态机非阻塞读取与空闲降频）
 │   ├── sy7t609_def.h        # SY7T609 寄存器/校准常量定义
 │   ├── energy_mgr.cpp/h     # 用电统计（延迟提交）
 │   ├── mqtt_mgr.cpp/h       # MQTT 客户端
-│   ├── ota_mgr.cpp/h        # OTA 升级
-│   └── log_buffer.cpp/h     # 日志缓冲
-├── scripts/                  # 构建辅助脚本
-│   └── gen_page_gz.py       # 预构建：index.html → index_html_gz.h
+│   ├── ota_mgr.cpp/h        # OTA 升级（禁用 Core LEAmDNS）
+│   └── log_buffer.cpp/h     # 日志缓冲与 RTC 崩溃日志
+├── .github/workflows/        # CI 自动发版流水线
+│   └── release.yml          # 云端编译、产物校验、写 dist/、发布 Release 与刷 CDN
+├── scripts/                  # 构建与发版脚本
+│   ├── gen_page_gz.py       # 预构建：index.html → index_html_gz.h
+│   └── release.py           # 本地一键干净编译、版本/魔数校验、发布 Release 与刷 CDN
 ├── cmpower-firmware/        # ESPHome 集成与固件分析
 ├── cmpower原理图.svg        # 硬件原理图
 ├── platformio.ini           # PlatformIO 配置
@@ -631,7 +677,7 @@ esp8266-powerstrip/
 
 - [PubSubClient](https://github.com/knolleary/pubsubclient) - MQTT 客户端
 - [EspSoftwareSerial](https://github.com/plerup/espsoftwareserial) - 软件串口
-- [ESP8266mDNS](https://github.com/esp8266/Arduino/tree/master/libraries/ESP8266mDNS) - mDNS 响应
+- ESP8266 Arduino Core 内置库：`ESP8266WiFi`、`ESP8266WebServer`、`DNSServer`、`ArduinoOTA`、`Ticker`、`EEPROM`（mDNS/LLMNR 由自研 `src/mdns_responder.cpp` 实现，运行时不启用 Core `ESP8266mDNS`）
 
 ## 许可证
 
@@ -639,6 +685,7 @@ MIT License
 
 ## 版本历史
 
+- **v5.10.25** - **在线固件更新闭环加固**：替换默认 `ESP8266HTTPUpdateServer` 为自研加固 `/update`（刷写期间禁止 WiFi 休眠/扫描/计量并持续喂狗、刷写前自动落盘 EEPROM、校验 `0xE9` 魔数与最小体积、失败严格返回 HTTP 500 JSON，消除失败误报成功）；`/api/checkupdate` 新增 `freeSpace` 预校验；前端补齐 30 分钟静默自动查新、修复轮询误清 `updBadge` 与失败后 `_upgrading` 锁死 Bug、升级为四源并行检测 + 四 CDN 镜像顺序容错下载（`cdn/fastly/gcore.jsdelivr` + `raw.githubusercontent`）+ 浏览器端魔数/SHA-256 校验，移除手动 OTA 误关 EEPROM 电表开关逻辑；新增 `.github/workflows/release.yml`（支持 `workflow_dispatch` 云端一键发版与 tag 发布）并加固 `scripts/release.py`（强制干净编译、魔数与编入版本号断言、`--notes`/`--dry-run`、自动刷新 jsDelivr 缓存）；**三档省电架构与深度功耗优化**：新增「常醒 / 均衡 (Modem-sleep) / 极致 (Light-sleep)」三档省电选择器（EEPROM `146`，`/api/power_mode`，Web「功耗优化」卡片实时显示休眠态、热点态与发射功率）；均衡/极致模式联网后自动关闭冗余 SoftAP 切入纯 STA 休眠并在断网时自动恢复；**GPIO4 按键 `IRAM_ATTR` 中断 + mDNS/LLMNR `onRx` 轻量 `esp_schedule()` 亚毫秒唤醒**（命中 `power.local` 提前唤醒至 `NONE_SLEEP`，兼顾单芯片 ~3–8 mA 空闲电流与即时响应）；空闲主循环动态 `esp_delay(20/100)`；继电器全关空闲时 SY7T609 降频至 3s/5s、MQTT 心跳与空闲上报放宽至 60s；`boostTxPower()` 超时立即回落至 RSSI 适配功率；**硬件看门狗与稳定性加固**（`ArduinoOTA.begin(false)` 禁用 Core `LEAmDNS`、继电器使能脉冲 `Ticker` 10ms 自动拉高兜底、消除扫描重入与 `/api/scan` 栈溢出、异步 `RelayLog` 提交防 `flushPendingEEPROM` 饿死、MQTT 2s 超时、修复 `ButtonDetect`/计费历史/月度电量滚存/红灯闪烁计时冲突与 `custom_crash_callback` 边界防护）
 - **v5.10.24** - 重新构建发布（修复 v5.10.23 首次发布时构建未重编、版本字符串仍为 5.10.22 的问题）；内容同 v5.10.23：EEPROM 地址冲突修复与迁移、UART0 串口冲突修复（`DBG_SERIAL_PRINTF`）、mDNS/LLMNR responder 重写（UdpContext/netif）、拔除检测空载死区修复（`p >= 0.0f` + 电压 >50V 校验）、Web JSON 转义、SY7T609 分段喂狗（`delayWithWdt`）、WiFi `isConnecting()`
 - **v5.10.23** - 底层稳定性修复合集：**EEPROM 地址冲突修复**（`MDNS_ALWAYS` 219→144、`SY7T609_CALIB_FLAG` 212→145；拔除断电阈值与红灯开关地址集中到 config.h 统一管理，防止覆盖）；**UART0 串口冲突修复**（SY7T609 占用 UART0 时调试日志不再写 Serial，新增 `DBG_SERIAL_PRINTF`）；**mDNS/LLMNR responder 重写**（改用 UdpContext/netif 接口，遵循 RFC 6762/4795）；**拔除检测空载死区修复**（空载时芯片把功率钳到 0.0W 导致检测失效——改为 `p >= 0.0f` 参与判定，并用电压 >50V 排除未上电无效读数）；**Web JSON 字符串转义**（`jsonEscape`）；SY7T609 `delay` 分段喂狗（`delayWithWdt`）；WiFi 增加 `isConnecting()` 接口
 - **v5.10.21** - 24h 循环新增**生效星期**（周一至周日勾选，EEPROM 1006 位图，默认全周；只影响开启，跨午夜可完整走完）；新增**继电器动作持久化日志**（EEPROM 环形 24 条，掉电保留，每条含时间+动作+主副状态+原因标签：循环/倒计时/长通/拔除/计费/人来上电/按键/网页/启动，页面系统信息卡可查，`/api/relaylog`）；**功耗优化**：自适应 WiFi 休眠（空闲 5 分钟 MODEM_SLEEP，省约 50mA）、页面轮询自适应（隐藏即停/挂屏降频）、"保持局域网域名常醒"开关；**拔除检测**：循环上电后 10 秒宽限期，长通分支纳入「拔除断电」开关控制（此前无视开关）；**检测更新改三源并行**（jsDelivr 列表 / latest.json / GitHub API 实时源，2.5s 超时容错），一键升级按钮按检测结果门控；页面设备 IP 点按复制；时钟渲染 1s→30s；移除 302 缓存穿透与 `no-store` 响应头（恢复 bfcache，修复切回前台整页重载）；mDNS 补 AAAA/ANY/多问题应答（安卓方向兼容）

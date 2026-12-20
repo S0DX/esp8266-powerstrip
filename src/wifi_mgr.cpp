@@ -4,6 +4,8 @@
 #include "gpio_mgr.h"
 #include "time_mgr.h"
 #include "mdns_responder.h"
+#include "ota_mgr.h"
+#include "web_config.h"
 #include <EEPROM.h>
 
 WiFiManager::WiFiState WiFiManager::state_ = WiFiManager::STATE_IDLE;
@@ -22,7 +24,8 @@ unsigned long WiFiManager::last_rssi_check_ = 0;
 unsigned long WiFiManager::last_idle_retry_ = 0;
 WiFiSleepType WiFiManager::current_sleep_mode_ = WIFI_NONE_SLEEP;
 unsigned long WiFiManager::last_activity_ms_ = 0;
-bool WiFiManager::mdns_always_ = true;
+bool WiFiManager::mdns_always_ = false;
+WiFiManager::PowerMode WiFiManager::power_mode_ = WiFiManager::PWR_BALANCED;
 // P1: 动态功率提升状态
 float WiFiManager::current_tx_power_ = 14.0f;          // 默认 14dBm
 unsigned long WiFiManager::power_boost_until_ = 0;      // 0=未提升
@@ -46,11 +49,16 @@ static String ap_ssid_ = "PowerStrip";
 void WiFiManager::init() {
     buildAPSSID();
 
-    // 读取 STA 连接后自动关闭 AP 开关（默认不启用）
+    // 读取 STA 连接后自动关闭 AP 开关（性能常醒模式下由该开关控制；均衡/极致省电模式会自动管理 AP）
     auto_close_ap_ = (EEPROM.read(EEPROM_AUTO_CLOSE_AP_ADDR) == 0x01);
-    // 保持局域网域名常醒（默认启用，未初始化 0xFF 或 0x01 均为启用，仅显式写入 0x00 时关闭）
-    // 确保 power.local 开箱即可稳定解析，不被 MODEM_SLEEP 丢组播包阻塞
-    mdns_always_ = (EEPROM.read(EEPROM_MDNS_ALWAYS_ADDR) != 0x00);
+    // 读取省电档位（0=常醒, 1=均衡[默认], 2=极致）
+    uint8_t pmRaw = EEPROM.read(EEPROM_POWER_MODE_ADDR);
+    if (pmRaw <= (uint8_t)PWR_ULTRA) {
+        power_mode_ = (PowerMode)pmRaw;
+    } else {
+        power_mode_ = PWR_BALANCED;
+    }
+    mdns_always_ = (power_mode_ == PWR_PERFORMANCE);
     ap_closed_by_auto_ = false;
     sta_connected_time_ = 0;
     last_activity_ms_ = millis();
@@ -185,13 +193,23 @@ void WiFiManager::handle() {
             }
         }
 
-        // STA 连接成功后自动关闭 AP（如果开启该选项，预留 5 分钟窗口）
-        if (auto_close_ap_ && !ap_closed_by_auto_) {
-            if (sta_connected_time_ == 0) {
+        // 均衡/极致省电模式要求关闭 SoftAP 切为纯 STA 才能进入 Modem/Light-sleep；
+        // STA 断开时 restartAP() 会立即恢复热点，不丢失配网能力。
+        bool shouldAutoCloseAp = auto_close_ap_ || (power_mode_ != PWR_PERFORMANCE);
+        if (shouldAutoCloseAp && !ap_closed_by_auto_ && (WiFi.getMode() & WIFI_AP)) {
+            if (WiFi.softAPgetStationNum() > 0) {
+                // 有客户端连着 AP 时推迟关闭，避免打断配网或访问
                 sta_connected_time_ = millis();
-                DBG_SERIAL_PRINTF("[WiFi] Auto-close AP timer started (5 min window)\n");
-            } else if (millis() - sta_connected_time_ >= 300000) {
-                stopAP();
+            } else {
+                unsigned long apGraceMs = (power_mode_ == PWR_ULTRA) ? 60000UL
+                                        : (power_mode_ == PWR_BALANCED ? 120000UL : 300000UL);
+                if (sta_connected_time_ == 0) {
+                    sta_connected_time_ = millis();
+                    DBG_SERIAL_PRINTF("[WiFi] Auto-close AP timer started (%lus window)\n", apGraceMs / 1000UL);
+                } else if (millis() - sta_connected_time_ >= apGraceMs) {
+                    stopAP();
+                    last_sleep_update_ = 0;  // AP 关闭后立即评估进入休眠
+                }
             }
         }
     }
@@ -331,6 +349,7 @@ void WiFiManager::saveConfig(const char* ssid, const char* password) {
     DBG_SERIAL_PRINTF("[WiFi] Config saved: %s\n", ssid);
 
     // 尝试立即连接
+    noteActivity();
     state_ = STATE_CONNECTING;
     connection_start_time_ = millis();
     is_connecting_ = true;
@@ -537,19 +556,63 @@ void WiFiManager::updateMDNS() {
 
 void WiFiManager::noteActivity() {
     last_activity_ms_ = millis();
+    // 处于 Modem/Light-sleep 时立即同步唤醒回 NONE_SLEEP，确保后续 TCP/HTTP/按键零额外延迟
+    if (current_sleep_mode_ != WIFI_NONE_SLEEP) {
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
+        current_sleep_mode_ = WIFI_NONE_SLEEP;
+        last_sleep_update_ = last_activity_ms_;
+    }
+}
+
+bool WiFiManager::isRecentlyActive() {
+    if (last_activity_ms_ == 0) return false;
+    unsigned long windowMs = (power_mode_ == PWR_ULTRA) ? 30000UL : 60000UL;
+    return (unsigned long)(millis() - last_activity_ms_) < windowMs;
+}
+
+bool WiFiManager::isAPActive() {
+    return (WiFi.getMode() & WIFI_AP) != 0;
+}
+
+WiFiManager::PowerMode WiFiManager::getPowerMode() {
+    return power_mode_;
+}
+
+void WiFiManager::setPowerMode(PowerMode mode) {
+    if ((uint8_t)mode > (uint8_t)PWR_ULTRA) {
+        mode = PWR_BALANCED;
+    }
+    power_mode_ = mode;
+    mdns_always_ = (mode == PWR_PERFORMANCE);
+    EEPROM.write(EEPROM_POWER_MODE_ADDR, (uint8_t)mode);
+    EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, mdns_always_ ? 0x01 : 0x00);
+    EEPROM.commit();
+    DBG_SERIAL_PRINTF("[WiFi] Power mode set to %d (%s)\n", (int)mode,
+        mode == PWR_PERFORMANCE ? "performance" : (mode == PWR_BALANCED ? "balanced" : "ultra"));
+
+    if (mode == PWR_PERFORMANCE && ap_closed_by_auto_ && !auto_close_ap_) {
+        restartAP();
+    }
+    last_sleep_update_ = 0;
+    updateSleepMode();
+}
+
+unsigned long WiFiManager::recommendedLoopDelayMs() {
+    if (current_sleep_mode_ == WIFI_LIGHT_SLEEP) return 100;
+    if (current_sleep_mode_ == WIFI_MODEM_SLEEP) return 20;
+    return 1;
 }
 
 bool WiFiManager::isMdnsAlways() {
-    return mdns_always_;
+    return power_mode_ == PWR_PERFORMANCE;
 }
 
 void WiFiManager::setMdnsAlways(bool enabled) {
-    mdns_always_ = enabled;
-    EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, enabled ? 0x01 : 0x00);
-    EEPROM.commit();
-    DBG_SERIAL_PRINTF("[WiFi] mDNS always-on: %s\n", enabled ? "enabled" : "disabled");
-    last_sleep_update_ = 0;   // 立即按新策略生效
-    updateSleepMode();
+    if (enabled) {
+        setPowerMode(PWR_PERFORMANCE);
+    } else if (power_mode_ == PWR_PERFORMANCE) {
+        setPowerMode(PWR_BALANCED);
+    }
 }
 
 unsigned long WiFiManager::idleSeconds() {
@@ -564,34 +627,36 @@ void WiFiManager::updateSleepMode() {
     }
     last_sleep_update_ = millis();
 
-    constexpr unsigned long ACTIVITY_WINDOW_MS = 5UL * 60UL * 1000UL;  // 活跃窗口 5 分钟
-    bool recently_active = (last_activity_ms_ != 0) &&
-                           ((unsigned long)(millis() - last_activity_ms_) < ACTIVITY_WINDOW_MS);
+    WiFiSleepType target = WIFI_NONE_SLEEP;
+    // ESP8266 硬件要求纯 STA（SoftAP 关闭）下 Modem-sleep / Light-sleep 才能生效
+    bool canSleep = (power_mode_ != PWR_PERFORMANCE) &&
+                    (state_ == STATE_CONNECTED) &&
+                    (WiFi.status() == WL_CONNECTED) &&
+                    ((WiFi.getMode() & WIFI_AP) == 0) &&
+                    !isRecentlyActive() &&
+                    (WiFi.scanComplete() != WIFI_SCAN_RUNNING) &&
+                    !OTAManager::isUpdating() &&
+                    !WebConfigServer::isOtaUpdating() &&
+                    !GPIOManager::isEnablePulseActive();
 
-    WiFiSleepType target = WIFI_MODEM_SLEEP;
-    if (state_ != STATE_CONNECTED) {
-        target = WIFI_NONE_SLEEP;
-    } else if (WiFi.softAPgetStationNum() > 0) {
-        target = WIFI_NONE_SLEEP;
-    } else if (mdns_always_) {
-        target = WIFI_NONE_SLEEP;   // 域名常醒：保证 mDNS/LLMNR 随时可用
-    } else if (recently_active) {
-        target = WIFI_NONE_SLEEP;   // 活跃期内保持 mDNS 组播监听
+    if (canSleep) {
+        target = (power_mode_ == PWR_ULTRA) ? WIFI_LIGHT_SLEEP : WIFI_MODEM_SLEEP;
     }
 
     if (target != current_sleep_mode_) {
-        if (target == WIFI_MODEM_SLEEP) {
-            // MIN_SLEEP_T（listenInterval=0）：每个 DTIM 醒来接收广播/组播，尽可能兼容 mDNS
-            WiFi.setSleepMode(WIFI_MODEM_SLEEP, 0);
-        } else {
+        if (target == WIFI_NONE_SLEEP) {
             WiFi.setSleepMode(WIFI_NONE_SLEEP);
+        } else {
+            // MIN_SLEEP_T（listenInterval=0）：每个 DTIM 醒来接收广播/组播，
+            // 兼顾超低功耗与 power.local (mDNS/LLMNR) 及 MQTT 稳定可达
+            WiFi.setSleepMode(target, 0);
         }
         current_sleep_mode_ = target;
-        DBG_SERIAL_PRINTF("[WiFi] Sleep mode switched to %s\n",
-            target == WIFI_NONE_SLEEP ? "NONE" : "MODEM");
+        const char* name = (target == WIFI_NONE_SLEEP) ? "NONE"
+                         : (target == WIFI_LIGHT_SLEEP ? "LIGHT" : "MODEM");
+        DBG_SERIAL_PRINTF("[WiFi] Sleep mode switched to %s\n", name);
         log_buffer_printf_force("[PWR] wifi sleep=%s idle=%lus",
-            target == WIFI_NONE_SLEEP ? "NONE" : "MODEM",
-            last_activity_ms_ ? (unsigned long)((millis() - last_activity_ms_) / 1000UL) : 0UL);
+            name, last_activity_ms_ ? (unsigned long)((millis() - last_activity_ms_) / 1000UL) : 0UL);
     }
 }
 
@@ -606,6 +671,7 @@ void WiFiManager::stopAP() {
 
 void WiFiManager::restartAP() {
     if ((WiFi.getMode() & WIFI_AP) != 0) return;
+    noteActivity();
     WiFi.mode(WIFI_AP_STA);
     String apPass = getAPPassword();
     if (apPass.length() >= 8) {
@@ -627,7 +693,7 @@ void WiFiManager::setAutoCloseAP(bool enabled) {
     EEPROM.write(EEPROM_AUTO_CLOSE_AP_ADDR, enabled ? 0x01 : 0x00);
     EEPROM.commit();
     DBG_SERIAL_PRINTF("[WiFi] Auto-close AP: %s\n", enabled ? "enabled" : "disabled");
-    if (!enabled && ap_closed_by_auto_) {
+    if (!enabled && ap_closed_by_auto_ && power_mode_ == PWR_PERFORMANCE) {
         restartAP();
     }
 }
@@ -675,12 +741,19 @@ void WiFiManager::boostTxPower() {
 }
 
 void WiFiManager::handleTxPowerTimeout() {
-    constexpr float WEB_REQUEST_NORMAL_POWER = 14.0f;
     if (power_boost_until_ && (long)(millis() - power_boost_until_) >= 0) {
         power_boost_until_ = 0;
-        WiFi.setOutputPower(WEB_REQUEST_NORMAL_POWER);
-        current_tx_power_ = WEB_REQUEST_NORMAL_POWER;
-        DBG_SERIAL_PRINTF("[WiFi] TX power restored to normal\n");
+        last_rssi_check_ = 0;
+        float restorePower = tx_power_limited_ ? 12.0f : 14.0f;
+        if (state_ == STATE_CONNECTED && WiFi.status() == WL_CONNECTED) {
+            int rssi = WiFi.RSSI();
+            if (rssi < 0 && rssi >= -100) {
+                restorePower = computeTargetTxPower(rssi, current_tx_power_, tx_power_limited_);
+            }
+        }
+        WiFi.setOutputPower(restorePower);
+        current_tx_power_ = restorePower;
+        DBG_SERIAL_PRINTF("[WiFi] TX power restored to %.1f dBm\n", restorePower);
     }
 }
 
