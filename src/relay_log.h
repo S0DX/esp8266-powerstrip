@@ -30,8 +30,8 @@ public:
     static const uint8_t MAX_ENTRIES = 24;
 
     static void init();
-    // 追加一条记录（环形覆盖最旧）；返回 false 表示未启用存储
-    static bool add(uint8_t code, bool master, bool slave);
+    // 追加一条记录（环形覆盖最旧）。reason 占用状态字节高 6 位（0-63）
+    static bool add(uint8_t code, bool master, bool slave, uint8_t reason = 0);
     // 格式化为多行文本（新→旧），返回写入长度
     static int dump(char* out, size_t outSize);
     static uint8_t count();

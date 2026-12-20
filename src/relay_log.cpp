@@ -16,7 +16,7 @@ void RelayLog::init() {
     count_ = c;
 }
 
-bool RelayLog::add(uint8_t code, bool master, bool slave) {
+bool RelayLog::add(uint8_t code, bool master, bool slave, uint8_t reason) {
     int addr = EEPROM_RELAY_LOG_DATA_ADDR + head_ * 6;
     uint32_t ts = TimeManager::isValid() ? (uint32_t)time(nullptr) : 0;
     EEPROM.write(addr,     (uint8_t)(ts & 0xFF));
@@ -24,7 +24,7 @@ bool RelayLog::add(uint8_t code, bool master, bool slave) {
     EEPROM.write(addr + 2, (uint8_t)((ts >> 16) & 0xFF));
     EEPROM.write(addr + 3, (uint8_t)((ts >> 24) & 0xFF));
     EEPROM.write(addr + 4, code);
-    EEPROM.write(addr + 5, (uint8_t)((master ? 0x01 : 0x00) | (slave ? 0x02 : 0x00)));
+    EEPROM.write(addr + 5, (uint8_t)(((reason & 0x3F) << 2) | (master ? 0x01 : 0x00) | (slave ? 0x02 : 0x00)));
 
     head_ = (uint8_t)((head_ + 1) % MAX_ENTRIES);
     if (count_ < MAX_ENTRIES) count_++;
@@ -51,6 +51,23 @@ static const char* codeName(uint8_t code) {
     }
 }
 
+static const char* reasonName(uint8_t r) {
+    switch (r) {
+        case 1:  return " [手动]";
+        case 2:  return " [循环]";
+        case 3:  return " [倒计时]";
+        case 4:  return " [长通]";
+        case 5:  return " [计费]";
+        case 6:  return " [拔除]";
+        case 7:  return " [人来上电]";
+        case 8:  return " [按键]";
+        case 9:  return " [网页]";
+        case 10: return " [MQTT]";
+        case 11: return " [启动]";
+        default: return "";
+    }
+}
+
 int RelayLog::dump(char* out, size_t outSize) {
     if (!out || outSize == 0) return 0;
     int n = 0;
@@ -64,6 +81,7 @@ int RelayLog::dump(char* out, size_t outSize) {
                     | ((uint32_t)EEPROM.read(addr + 3) << 24);
         uint8_t code = EEPROM.read(addr + 4);
         uint8_t st = EEPROM.read(addr + 5);
+        uint8_t reason = (uint8_t)(st >> 2);
         char tbuf[24];
         if (ts == 0) {
             snprintf(tbuf, sizeof(tbuf), "时间未sync");
@@ -73,9 +91,10 @@ int RelayLog::dump(char* out, size_t outSize) {
             if (ti) snprintf(tbuf, sizeof(tbuf), "%02d-%02d %02d:%02d", ti->tm_mon + 1, ti->tm_mday, ti->tm_hour, ti->tm_min);
             else snprintf(tbuf, sizeof(tbuf), "%lu", (unsigned long)ts);
         }
-        int w = snprintf(out + n, outSize - n, "%s %s 主%s 副%s\n",
+        int w = snprintf(out + n, outSize - n, "%s %s 主%s 副%s%s\n",
                          tbuf, codeName(code),
-                         (st & 0x01) ? "开" : "关", (st & 0x02) ? "开" : "关");
+                         (st & 0x01) ? "开" : "关", (st & 0x02) ? "开" : "关",
+                         reasonName(reason));
         if (w < 0) break;
         n += w;
     }
