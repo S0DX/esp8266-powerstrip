@@ -3,6 +3,7 @@
 #include "sy7t609.h"
 #include "gpio_mgr.h"
 #include "time_mgr.h"
+#include <math.h>
 
 float EnergyManager::total_energy_ = 0;
 unsigned long EnergyManager::last_save_time_ = 0;
@@ -56,21 +57,23 @@ static bool migrateEnergyBlock(int oldAddr, int newAddr, uint32_t magic, int dat
     }
     // 擦除旧 magic，防止重复迁移
     EEPROM.write(oldAddr, 0);
-    Serial.printf("[Energy] Migrated block from %d to %d\n", oldAddr, newAddr);
+    DBG_SERIAL_PRINTF("[Energy] Migrated block from %d to %d\n", oldAddr, newAddr);
     return true;
 }
 
 void EnergyManager::init() {
-    // 首次新版布局：把旧地址数据迁移到新地址（若旧数据仍有效）
-    bool migrated = false;
-    migrated |= migrateEnergyBlock(EEPROM_ENERGY_TOTAL_ADDR_OLD, EEPROM_ENERGY_TOTAL_ADDR,
-                       ENERGY_MAGIC, sizeof(float));
-    migrated |= migrateEnergyBlock(EEPROM_ENERGY_HISTORY_ADDR_OLD, EEPROM_ENERGY_HISTORY_ADDR,
-                       ENERGY_HISTORY_MAGIC, 7 * sizeof(float));
-    migrated |= migrateEnergyBlock(EEPROM_ENERGY_MONTHLY_ADDR_OLD, EEPROM_ENERGY_MONTHLY_ADDR,
-                       ENERGY_MONTHLY_MAGIC, 3 * sizeof(float));
-    if (migrated) {
-        EEPROM.commit();
+    // 仅在旧版布局时迁移旧地址数据，避免新布局下的计费/域名区域被误识别
+    if (EEPROM.read(EEPROM_LAYOUT_VERSION_ADDR) != EEPROM_LAYOUT_VERSION) {
+        bool migrated = false;
+        migrated |= migrateEnergyBlock(EEPROM_ENERGY_TOTAL_ADDR_OLD, EEPROM_ENERGY_TOTAL_ADDR,
+                           ENERGY_MAGIC, sizeof(float));
+        migrated |= migrateEnergyBlock(EEPROM_ENERGY_HISTORY_ADDR_OLD, EEPROM_ENERGY_HISTORY_ADDR,
+                           ENERGY_HISTORY_MAGIC, 7 * sizeof(float));
+        migrated |= migrateEnergyBlock(EEPROM_ENERGY_MONTHLY_ADDR_OLD, EEPROM_ENERGY_MONTHLY_ADDR,
+                           ENERGY_MONTHLY_MAGIC, 3 * sizeof(float));
+        if (migrated) {
+            EEPROM.commit();
+        }
     }
 
     uint8_t buf[8] = {0};
@@ -80,9 +83,13 @@ void EnergyManager::init() {
     uint32_t magic = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
                      ((uint32_t)buf[2] << 8) | buf[3];
     if (magic == ENERGY_MAGIC) {
-        memcpy(&total_energy_, &buf[4], sizeof(float));
-        last_saved_energy_ = total_energy_;
-        Serial.printf("[Energy] Loaded from flash: %.2f Wh\n", total_energy_);
+        float val = 0.0f;
+        memcpy(&val, &buf[4], sizeof(float));
+        if (!isnan(val) && !isinf(val) && val >= 0.0f && val < 1e9f) {
+            total_energy_ = val;
+            last_saved_energy_ = total_energy_;
+            DBG_SERIAL_PRINTF("[Energy] Loaded from flash: %.2f Wh\n", total_energy_);
+        }
     }
 
     uint8_t histMagic[4] = {0};
@@ -97,9 +104,11 @@ void EnergyManager::init() {
             for (int i = 0; i < 4; i++) {
                 v[i] = EEPROM.read(EEPROM_ENERGY_HISTORY_ADDR + 4 + d * 4 + i);
             }
-            memcpy(&history_[d], v, sizeof(float));
+            float fv = 0.0f;
+            memcpy(&fv, v, sizeof(float));
+            history_[d] = (!isnan(fv) && !isinf(fv) && fv >= 0.0f && fv < 1e7f) ? fv : 0.0f;
         }
-        Serial.println("[Energy] History loaded from flash");
+        DBG_SERIAL_PRINTF("[Energy] History loaded from flash\n");
     }
 
     uint8_t mthMagic[4] = {0};
@@ -114,13 +123,16 @@ void EnergyManager::init() {
             for (int i = 0; i < 4; i++) {
                 v[i] = EEPROM.read(EEPROM_ENERGY_MONTHLY_ADDR + 4 + d * 4 + i);
             }
-            memcpy(&monthly_history_[d], v, sizeof(float));
+            float fv = 0.0f;
+            memcpy(&fv, v, sizeof(float));
+            monthly_history_[d] = (!isnan(fv) && !isinf(fv) && fv >= 0.0f && fv < 1e8f) ? fv : 0.0f;
         }
-        Serial.println("[Energy] Monthly history loaded from flash");
+        DBG_SERIAL_PRINTF("[Energy] Monthly history loaded from flash\n");
     }
 
     day_start_energy_ = total_energy_;
     day_start_time_ = millis();
+    month_start_energy_ = total_energy_;
 
     // 24h 逐小时统计恢复（v5.9）：滚动最近 24 小时
     uint8_t hhBuf[8] = {0};
@@ -131,7 +143,8 @@ void EnergyManager::init() {
                        ((uint32_t)hhBuf[2] << 8) | hhBuf[3];
     if (hhMagic == ENERGY_HOURLY_MAGIC) {
         hourly_last_hour_ = (int8_t)hhBuf[4];
-        hourly_head_ = (int8_t)hhBuf[5] % 24;
+        int rawHead = (int8_t)hhBuf[5];
+        hourly_head_ = ((rawHead % 24) + 24) % 24;
         hourly_count_ = (int8_t)hhBuf[6];
         if (hourly_count_ < 0 || hourly_count_ > 24) hourly_count_ = 0;
         for (int h = 0; h < 24; h++) {
@@ -139,21 +152,26 @@ void EnergyManager::init() {
             for (int i = 0; i < 4; i++) {
                 v[i] = EEPROM.read(EEPROM_ENERGY_HOURLY_ADDR + 8 + h * 4 + i);
             }
-            memcpy(&hourly_[h], v, sizeof(float));
-            if (hourly_[h] < 0 || hourly_[h] > 99999) hourly_[h] = 0;
+            float fv = 0.0f;
+            memcpy(&fv, v, sizeof(float));
+            hourly_[h] = (!isnan(fv) && !isinf(fv) && fv >= 0.0f && fv < 99999.0f) ? fv : 0.0f;
         }
         // saved_total 位于布局末尾：8 + 96 = 104 字节偏移
         uint8_t sv[4] = {0};
         for (int i = 0; i < 4; i++) {
             sv[i] = EEPROM.read(EEPROM_ENERGY_HOURLY_ADDR + 104 + i);
         }
-        memcpy(&hourly_saved_total_, sv, sizeof(float));
-        memcpy(&hourly_saved_total_, sv, sizeof(float));
-        // 当前桶恢复：saved 值 + (重启后的 total - 持久化时的 total)
-        float recovered = hourly_[hourly_head_] + (total_energy_ - hourly_saved_total_);
-        hourly_[hourly_head_] = (recovered > 0 && recovered < 99999) ? recovered : hourly_[hourly_head_];
+        float savedTotal = 0.0f;
+        memcpy(&savedTotal, sv, sizeof(float));
+        if (!isnan(savedTotal) && !isinf(savedTotal) && savedTotal >= 0.0f) {
+            hourly_saved_total_ = savedTotal;
+            float recovered = hourly_[hourly_head_] + (total_energy_ - hourly_saved_total_);
+            if (!isnan(recovered) && recovered > 0.0f && recovered < 99999.0f) {
+                hourly_[hourly_head_] = recovered;
+            }
+        }
         hourly_snapshot_ = total_energy_;
-        Serial.printf("[Energy] Hourly stats restored: head=%d count=%d lastHour=%d\n",
+        DBG_SERIAL_PRINTF("[Energy] Hourly stats restored: head=%d count=%d lastHour=%d\n",
             hourly_head_, hourly_count_, hourly_last_hour_);
     } else {
         hourly_snapshot_ = total_energy_;
@@ -193,25 +211,32 @@ void EnergyManager::handle() {
         day_start_energy_ = total_energy_;
         day_start_time_ = millis();
         saveHistory();
-        Serial.printf("[Energy] Day rollover: today used %.2f Wh\n", today_used);
+        DBG_SERIAL_PRINTF("[Energy] Day rollover: today used %.2f Wh\n", today_used);
     }
 
-    time_t now_time = time(nullptr);
-    struct tm* timeinfo = localtime(&now_time);
-    if (timeinfo && timeinfo->tm_year >= 100) {
-        if (month_start_year_ == 0 ||
-            timeinfo->tm_mon != month_start_month_ ||
-            timeinfo->tm_year != month_start_year_) {
-            float month_used = total_energy_ - month_start_energy_;
-            monthly_history_[0] = monthly_history_[1];
-            monthly_history_[1] = monthly_history_[2];
-            monthly_history_[2] = month_used;
-            month_start_energy_ = total_energy_;
-            month_start_time_ = millis();
-            month_start_year_ = timeinfo->tm_year;
-            month_start_month_ = timeinfo->tm_mon;
-            saveMonthlyHistory();
-            Serial.printf("[Energy] Month rollover: month used %.2f Wh\n", month_used);
+    if (TimeManager::isValid()) {
+        time_t now_time = TimeManager::now();
+        struct tm* timeinfo = localtime(&now_time);
+        if (timeinfo && timeinfo->tm_year >= 100) {
+            if (month_start_year_ == 0) {
+                // 重启后首次校时仅锚定当前年月，不触发跨月滚动覆盖上月历史
+                month_start_year_ = timeinfo->tm_year;
+                month_start_month_ = timeinfo->tm_mon;
+                month_start_energy_ = total_energy_;
+                month_start_time_ = millis();
+            } else if (timeinfo->tm_mon != month_start_month_ ||
+                       timeinfo->tm_year != month_start_year_) {
+                float month_used = total_energy_ - month_start_energy_;
+                monthly_history_[0] = monthly_history_[1];
+                monthly_history_[1] = monthly_history_[2];
+                monthly_history_[2] = month_used;
+                month_start_energy_ = total_energy_;
+                month_start_time_ = millis();
+                month_start_year_ = timeinfo->tm_year;
+                month_start_month_ = timeinfo->tm_mon;
+                saveMonthlyHistory();
+                DBG_SERIAL_PRINTF("[Energy] Month rollover: month used %.2f Wh\n", month_used);
+            }
         }
     }
 
@@ -308,7 +333,7 @@ void EnergyManager::saveMonthlyHistory() {
         }
     }
     GPIOManager::requestEEPROMCommit();  // 延迟提交，避免高频 commit 触发 BOD
-    Serial.println("[Energy] Monthly history saved to flash");
+    DBG_SERIAL_PRINTF("[Energy] Monthly history saved to flash\n");
 }
 
 void EnergyManager::save() {
@@ -319,7 +344,7 @@ void EnergyManager::save() {
         EEPROM.write(EEPROM_ENERGY_TOTAL_ADDR + i, buf[i]);
     }
     GPIOManager::requestEEPROMCommit();  // 延迟提交，由主循环统一调度
-    Serial.printf("[Energy] Saved: %.2f Wh\n", total_energy_);
+    DBG_SERIAL_PRINTF("[Energy] Saved: %.2f Wh\n", total_energy_);
 }
 
 void EnergyManager::saveHistory() {

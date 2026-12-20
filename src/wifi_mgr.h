@@ -9,6 +9,7 @@ public:
     static void init();
     static void handle();
     static bool isConnected();
+    static bool isConnecting();
     static String getAPSuffix();
     static void setAPSuffix(const char* suffix);
     static String getHostname();
@@ -67,6 +68,8 @@ private:
     static bool tx_power_limited_;
     static unsigned long sta_connected_time_;
     static unsigned long last_sleep_update_;
+    static unsigned long last_rssi_check_;
+    static unsigned long last_idle_retry_;
     static unsigned long last_activity_ms_;
     static bool mdns_always_;   // 最近一次 Web/MQTT 活动时间（自适应休眠）
     static WiFiSleepType current_sleep_mode_;

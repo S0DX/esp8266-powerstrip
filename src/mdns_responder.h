@@ -2,57 +2,75 @@
 #define MDNS_RESPONDER_H
 
 #include <Arduino.h>
-#include <WiFiUdp.h>
+#include <IPAddress.h>
+
+class UdpContext;
+struct netif;
 
 /**
- * 轻量 mDNS responder：只做一件事——应答 {hostname}.local 的 A 记录查询。
+ * 轻量 RFC 6762 (mDNS) + RFC 4795 (LLMNR) 应答器。
  *
- * 为什么不用 core 的 ESP8266mDNS：
- *  1. 它在 AP_STA 双模下绑定接口不稳定（wifi_mgr 里为此做过切模式 hack，仍然不可靠）；
- *  2. 纯 AP 模式下它 advertise 的是 station IP，AP 客户端解析不到；
- *  3. modem sleep 会丢 5353 组播查询包。
- *
- * 本实现同时监听 STA 与 AP 两个接口的 224.0.0.251:5353 组播，按查询到达的
- * 接口回对应的 A 记录（STA 查询回 STA IP，AP 查询回 192.168.4.1），
- * 单播直接回给查询者，AP 与局域网两种场景都能解析 power.local。
- * 注意：responder 运行期间 WiFi 必须保持 NONE_SLEEP，由 updateSleepMode 协调。
+ * 设计要点：
+ *  1. mDNS（5353）与 LLMNR（5355）各仅使用一个 UdpContext 绑定 INADDR_ANY，
+ *     并在所有处于 UP 状态的 netif（STA + SoftAP）上开启 NETIF_FLAG_IGMP 并加入组播组，
+ *     彻底避免双 WiFiUDP 绑定 5353 导致的 ERR_USE 冲突以及 SoftAP 缺 IGMP 标志问题。
+ *  2. 收到查询时通过 UdpContext::getInputNetif() 精确判断来源接口，返回对应接口的 IPv4
+ *     （STA 查询回 STA IP，AP 查询回 SoftAP IP），即使路由器网段与 AP 同为 192.168.4.x 也不错乱。
+ *  3. 严格遵守 RFC 6762：
+ *     - 标准 mDNS 组播响应：ID=0、QDCOUNT=0、CLASS=IN+cache-flush(0x8001)、IP TTL=255，
+ *       并在 Additional（或仅查 AAAA 时的 Answer）携带 NSEC 否定记录（仅置 A 位），
+ *       避免 macOS/iOS/Windows/Linux 等待 AAAA 超时；
+ *     - Legacy 单播查询（源端口 != 5353）：回显 queryId 与单条 Question，CLASS=0x0001（无 cache-flush），TTL=10s；
+ *     - 完整支持 DNS 名称压缩指针与多问题报文解析。
+ *  4. 严格遵守 RFC 4795（LLMNR）：响应 flags=0x8000（绝不置 Conflict 位 0x04）、CLASS=0x0001、TTL=30s。
+ *  5. 完全在主循环（CONT 上下文）轮询处理，不注册 lwIP onRx 回调，避免 SYS 上下文阻塞引发硬件看门狗。
  */
 class MDNSResponder {
 public:
-    // 绑定两个接口的组播并记录 hostname（取自 WiFiManager::getHostname()）
     static void start();
-    // 主循环调用：收查询、回响应；每 10s 检查 IP/模式变化自动重绑
     static void handle();
+    static void rebind();
     static bool running();
     static void stop();
 
 private:
-    static WiFiUDP udp_sta_;
-    static WiFiUDP udp_ap_;
-    static WiFiUDP udp_llmnr_;
+    static UdpContext* mdns_ctx_;
+    static UdpContext* llmnr_ctx_;
     static IPAddress sta_ip_;
     static IPAddress ap_ip_;
+    static bool ap_was_on_;
     static char hostname_[13];   // 最长 10 字符（EEPROM_HOSTNAME_MAX_LEN）+ NUL
     static bool started_;
-    static bool sta_ok_;
-    static bool ap_ok_;
-    static unsigned long last_rebind_ms_;
+    static unsigned long last_check_ms_;
+    static uint8_t announce_left_;
+    static unsigned long next_announce_ms_;
+    static unsigned long last_mcast_reply_ms_;
 
-    static void rebind();
-    // 解析并应答单个实例上收到的查询；isMdns=true 匹配 <hostname>.local，
-    // false 匹配单标签 <hostname>（LLMNR，Windows）
-    static void process(WiFiUDP& udp, const IPAddress& ifIp, bool isAp, bool isMdns);
-    // 在报文中定位目标名字，返回起始偏移，未找到返回 -1
-    static int findName(const uint8_t* buf, int len, int* nameLen, bool withLocal);
-    // 构造并发送 A 记录响应（mDNS 组播+单播双发；LLMNR 单播）
-    static void sendResponse(WiFiUDP& udp, const uint8_t* qname, int qnameLen,
-                             const IPAddress& ifIp, bool isMdns, uint16_t queryId,
-                             uint16_t qType, uint16_t qClass,
-                             const uint8_t* questions, int qLen, int qdcount);
-    // AAAA 查询的空回答（NOERROR + ANCOUNT=0）：Android 解析器会先问 AAAA，
-    // 无答复会判解析失败；规范的空响应让它回退去问 A
-    static void sendEmptyResponse(WiFiUDP& udp, const IPAddress& ifIp, bool isMdns,
-                                  uint16_t queryId, const uint8_t* questions, int qLen, int qdcount);
+    static void releaseSockets();
+    static void joinGroupAllNetifs(const IPAddress& group);
+    static void leaveGroupAllNetifs(const IPAddress& group);
+    static void processSocket(UdpContext* ctx, bool isMdns);
+    static void handleQuery(UdpContext* ctx, const uint8_t* buf, int len,
+                            netif* inNetif, const IPAddress& ifIp,
+                            const IPAddress& remoteIp, uint16_t remotePort,
+                            bool isMdns);
+
+    // 解码偏移 off 处的 DNS 名字（完整支持压缩指针），返回是否匹配目标名，
+    // 并将 *nextOff 推进到该名字之后的 QTYPE 位置。解码失败返回 -1，不匹配返回 0，匹配返回 1。
+    static int matchDnsName(const uint8_t* buf, int len, int off, int* nextOff, bool withLocal);
+    static int encodeWireName(uint8_t* out, int maxLen, bool withLocal);
+
+    // 构造并发送标准 RFC 6762 mDNS 响应（组播或 QU 单播）
+    static void sendMdnsStandard(UdpContext* ctx, netif* outNetif, const IPAddress& ifIp,
+                                 const IPAddress& destIp, uint16_t destPort,
+                                 bool isMulticast, bool includeAInAnswer);
+    // 构造并发送 RFC 6762 Section 6.7 Legacy 单播响应，或 RFC 4795 LLMNR 单播响应
+    static void sendUnicastLegacyOrLlmnr(UdpContext* ctx, const IPAddress& ifIp,
+                                         const IPAddress& remoteIp, uint16_t remotePort,
+                                         bool isMdns, uint16_t queryId,
+                                         uint16_t qType, uint16_t qClass, bool hasAnswer);
+    // 发送主动通告（所有活跃接口）
+    static void sendAnnouncements();
 };
 
 #endif

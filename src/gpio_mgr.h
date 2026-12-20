@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <EEPROM.h>
+#include <Ticker.h>
 
 class GPIOManager {
 public:
@@ -138,7 +139,7 @@ public:
     static bool isButtonAutoTimerEnabled();
     static void setButtonAutoTimerEnabled(bool en);
     static void requestEEPROMCommit();
-    static void flushPendingEEPROM();
+    static void flushPendingEEPROM(bool force = false);
     static void handleEnablePulse();
 
     static bool isButtonDetectEnabled();
@@ -163,6 +164,8 @@ private:
     static LEDMode red_mode_;
     static unsigned long blink_timer_;
     static bool blink_state_;
+    static unsigned long red_blink_timer_;
+    static bool red_blink_state_;
     
     // 定时器相关
     static bool timer_enabled_;
@@ -214,9 +217,12 @@ private:
     static uint8_t wifi_detect_current_interval_; // 当前自动扫描间隔秒数
     static bool wifi_detect_only_master_;      // 人来上电仅打开主继电器
     static uint8_t timer_source_;              // 0=manual, 1=wifi_detect
+    static void endEnablePulse();
     static bool eeprom_dirty_;
+    static unsigned long eeprom_dirty_since_;
     static unsigned long enable_pulse_start_;
-    static bool enable_pulse_active_;
+    static volatile bool enable_pulse_active_;
+    static Ticker enable_pulse_ticker_;
 };
 
 #endif

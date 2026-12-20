@@ -16,6 +16,8 @@ bool GPIOManager::latch_enabled_ = false;
 GPIOManager::LEDMode GPIOManager::red_mode_ = LED_OFF;
 unsigned long GPIOManager::blink_timer_ = 0;
 bool GPIOManager::blink_state_ = false;
+unsigned long GPIOManager::red_blink_timer_ = 0;
+bool GPIOManager::red_blink_state_ = false;
 bool GPIOManager::red_led_enabled_ = true;   // 默认红灯开启
 
 // 定时器相关
@@ -27,7 +29,6 @@ uint8_t GPIOManager::timer_target_ = 0;   // 0=both, 1=master-only
 
 #define EEPROM_LOCK_ADDR          200
 #define EEPROM_MAGIC_LOCK         0x42
-#define EEPROM_RED_LED_ADDR       203
 #define EEPROM_CYCLE_MAGIC_ADDR   204
 #define EEPROM_CYCLE_ENABLED_ADDR 205
 #define EEPROM_CYCLE_SH_ADDR      206
@@ -89,20 +90,23 @@ uint8_t GPIOManager::wifi_detect_current_interval_ = 15;
 bool GPIOManager::wifi_detect_only_master_ = false;
 uint8_t GPIOManager::timer_source_ = 0;
 bool GPIOManager::eeprom_dirty_ = false;
+unsigned long GPIOManager::eeprom_dirty_since_ = 0;
 unsigned long GPIOManager::enable_pulse_start_ = 0;
-bool GPIOManager::enable_pulse_active_ = false;
+volatile bool GPIOManager::enable_pulse_active_ = false;
+Ticker GPIOManager::enable_pulse_ticker_;
 static unsigned long eeprom_last_commit_ = 0;
 static bool button_detect_scan_requested_ = false;
 static uint16_t wifi_detect_hourly_appear_[24] = {0};
 static uint16_t wifi_detect_hourly_total_[24] = {0};
 
-#define EEPROM_POWER_OFF_ENABLED_ADDR 212
-#define EEPROM_POWER_OFF_THRESHOLD_ADDR 213
-// EEPROM_BILLING_ENABLED_ADDR / EEPROM_BILLING_THRESHOLD_KWH_ADDR 已在 config.h 定义（214/215），此处不再重复
+// EEPROM_POWER_OFF_* / EEPROM_BILLING_* 已统一定义于 config.h
 #define EEPROM_CONFIG_MAGIC_ADDR 199
 #define EEPROM_CONFIG_MAGIC 0xD7
 
 static void migrateBillingHistory() {
+    // 仅在旧版 EEPROM 布局下执行一次性迁移，防止新版布局误读复用区域
+    if (EEPROM.read(EEPROM_LAYOUT_VERSION_ADDR) == EEPROM_LAYOUT_VERSION) return;
+
     // 若新地址已存在有效计数，说明已迁移过
     uint8_t newCount = EEPROM.read(EEPROM_BILLING_HISTORY_COUNT_ADDR);
     if (newCount <= EEPROM_BILLING_HISTORY_MAX) return;
@@ -116,7 +120,7 @@ static void migrateBillingHistory() {
     EEPROM.write(EEPROM_BILLING_HISTORY_COUNT_ADDR, oldCount);
     EEPROM.write(EEPROM_BILLING_HISTORY_COUNT_ADDR_OLD, 0xFF);
     EEPROM.commit();
-    Serial.println("[GPIO] Billing history migrated to new EEPROM layout");
+    DBG_SERIAL_PRINTF("[GPIO] Billing history migrated to new EEPROM layout\n");
 }
 
 void GPIOManager::init() {
@@ -254,8 +258,9 @@ void GPIOManager::init() {
         wifi_detect_rssi_threshold_ = -70;  // 默认 -70dBm
     }
 
-    // 向后兼容：旧固件将 WiFi 检测目标 magic 存在 292，新位置为 286
-    if (EEPROM.read(EEPROM_WIFIDETECT_MAGIC) != EEPROM_WIFIDETECT_MAGIC_VAL &&
+    // 向后兼容：旧固件将 WiFi 检测目标 magic 存在 292，新位置为 286（仅旧布局下迁移）
+    if (EEPROM.read(EEPROM_LAYOUT_VERSION_ADDR) != EEPROM_LAYOUT_VERSION &&
+        EEPROM.read(EEPROM_WIFIDETECT_MAGIC) != EEPROM_WIFIDETECT_MAGIC_VAL &&
         EEPROM.read(EEPROM_WIFIDETECT_MAGIC_ADDR_OLD) == EEPROM_WIFIDETECT_MAGIC_VAL) {
         EEPROM.write(EEPROM_WIFIDETECT_MAGIC, EEPROM_WIFIDETECT_MAGIC_VAL);
         EEPROM.write(EEPROM_WIFIDETECT_MAGIC_ADDR_OLD, 0);
@@ -402,8 +407,9 @@ void GPIOManager::init() {
         uint8_t bse_buf[4] = {0};
         for (int i = 0; i < 4; i++) bse_buf[i] = EEPROM.read(EEPROM_BILLING_START_ENERGY_ADDR + i);
         memcpy(&billing_start_energy_, bse_buf, sizeof(float));
-        if (billing_start_energy_ < 0 || billing_start_energy_ > 999999) {
-            billing_start_energy_ = 0;
+        if (isnan(billing_start_energy_) || isinf(billing_start_energy_) ||
+            billing_start_energy_ < 0.0f || billing_start_energy_ > 999999.0f) {
+            billing_start_energy_ = 0.0f;
         }
         billing_start_time_ = 0;
         for (int i = 0; i < 4; i++) {
@@ -428,6 +434,8 @@ void GPIOManager::init() {
         relay_master_state_ = true;
         digitalWrite(RELAY_MASTER_PIN, LOW);
         triggerRelayEnable();
+        delay(RELAY_ENABLE_PULSE_MS + 2);
+        handleEnablePulse();
         DBG_PRINTF("[GPIO] Latch mode restored: master relay forced ON\n");
     }
 }
@@ -444,6 +452,9 @@ void GPIOManager::initRelayPins() {
     relay_master_state_ = false;
     relay_slave_state_ = false;
     triggerRelayEnable();
+    // 启动阶段同步完成 10ms 锁存脉冲，确保后续 EEPROM.commit / WiFi 初始化前 GPIO15 已恢复 HIGH
+    delay(RELAY_ENABLE_PULSE_MS + 2);
+    handleEnablePulse();
 
     DBG_PRINTF("[GPIO] Relay pins initialized (active LOW)\n");
 }
@@ -644,16 +655,24 @@ bool GPIOManager::isLatched() {
     return latch_enabled_;
 }
 
+void GPIOManager::endEnablePulse() {
+    digitalWrite(RELAY_ENABLE_PIN, HIGH);
+    enable_pulse_active_ = false;
+}
+
 void GPIOManager::triggerRelayEnable() {
+    enable_pulse_ticker_.detach();
     digitalWrite(RELAY_ENABLE_PIN, LOW);
     enable_pulse_start_ = millis();
     enable_pulse_active_ = true;
+    // 用硬件软件定时器兜底 10ms 后自动拉高 GPIO15，防止任意阻塞调用导致线圈长通/电源跌落
+    enable_pulse_ticker_.once_ms(RELAY_ENABLE_PULSE_MS, GPIOManager::endEnablePulse);
 }
 
 void GPIOManager::handleEnablePulse() {
     if (enable_pulse_active_ && millis() - enable_pulse_start_ >= RELAY_ENABLE_PULSE_MS) {
-        digitalWrite(RELAY_ENABLE_PIN, HIGH);
-        enable_pulse_active_ = false;
+        enable_pulse_ticker_.detach();
+        endEnablePulse();
     }
 }
 
@@ -735,10 +754,10 @@ void GPIOManager::updateLEDs() {
     }
 
     if (WiFi.status() != WL_CONNECTED && red_led_enabled_) {
-        if (millisDiff(millis(), blink_timer_) > 500) {
-            blink_timer_ = millis();
-            blink_state_ = !blink_state_;
-            digitalWrite(LED_RED_PIN, blink_state_ ? LOW : HIGH);
+        if (millisDiff(millis(), red_blink_timer_) > 500) {
+            red_blink_timer_ = millis();
+            red_blink_state_ = !red_blink_state_;
+            digitalWrite(LED_RED_PIN, red_blink_state_ ? LOW : HIGH);
         }
     } else if (red_mode_ == LED_ON && red_led_enabled_) {
         digitalWrite(LED_RED_PIN, LOW);
@@ -959,6 +978,9 @@ void GPIOManager::handleTimer() {
 // 24小时循环控制实现
 void GPIOManager::setCycleEnabled(bool enabled) {
     cycle_enabled_ = enabled;
+    if (!enabled) {
+        cycle_is_active_ = false;
+    }
     EEPROM.write(EEPROM_CYCLE_MAGIC_ADDR, EEPROM_CYCLE_MAGIC_V3);
     EEPROM.write(EEPROM_CYCLE_ENABLED_ADDR, enabled ? 1 : 0);
     requestEEPROMCommit();
@@ -1186,9 +1208,10 @@ float GPIOManager::getBillingThreshold() {
 }
 
 void GPIOManager::setBillingThresholdMoney(float yuan) {
-    uint16_t cents = (uint16_t)(yuan * 100.0f);
+    if (isnan(yuan) || yuan < 0.01f) yuan = 0.01f;
+    if (yuan > 655.35f) yuan = 655.35f;
+    uint16_t cents = (uint16_t)(yuan * 100.0f + 0.5f);
     if (cents < 1) cents = 1;
-    if (cents > 65535) cents = 65535;
     billing_threshold_money_cents_ = cents;
     EEPROM.write(EEPROM_BILLING_THRESHOLD_MONEY_ADDR, (cents >> 8) & 0xFF);
     EEPROM.write(EEPROM_BILLING_THRESHOLD_MONEY_ADDR + 1, cents & 0xFF);
@@ -1288,11 +1311,12 @@ void GPIOManager::stopBilling(BillingStopReason reason) {
 void GPIOManager::recordBillingHistory() {
     if (billing_start_time_ == 0) return;
     uint8_t count = EEPROM.read(EEPROM_BILLING_HISTORY_COUNT_ADDR);
+    if (count > EEPROM_BILLING_HISTORY_MAX) count = 0;  // 防止未初始化 EEPROM (0xFF) 越界
     if (count >= EEPROM_BILLING_HISTORY_MAX) {
-        // 队列满时移除最旧记录（前移）
+        // 队列满时移除最旧记录（record[1..N-1] 前移到 record[0..N-2]）
         for (uint8_t i = 1; i < EEPROM_BILLING_HISTORY_MAX; i++) {
-            int src = EEPROM_BILLING_HISTORY_ADDR + (i - 1) * EEPROM_BILLING_RECORD_SIZE;
-            int dst = EEPROM_BILLING_HISTORY_ADDR + i * EEPROM_BILLING_RECORD_SIZE;
+            int src = EEPROM_BILLING_HISTORY_ADDR + i * EEPROM_BILLING_RECORD_SIZE;
+            int dst = EEPROM_BILLING_HISTORY_ADDR + (i - 1) * EEPROM_BILLING_RECORD_SIZE;
             for (uint8_t j = 0; j < EEPROM_BILLING_RECORD_SIZE; j++) {
                 EEPROM.write(dst + j, EEPROM.read(src + j));
             }
@@ -1302,7 +1326,11 @@ void GPIOManager::recordBillingHistory() {
     int addr = EEPROM_BILLING_HISTORY_ADDR + count * EEPROM_BILLING_RECORD_SIZE;
     uint32_t startTime = billing_start_time_;
     float usedEnergy = getBillingUsedEnergy();
-    uint16_t costCents = (uint16_t)(getBillingUsedMoney() * 100.0f);
+    if (isnan(usedEnergy) || isinf(usedEnergy) || usedEnergy < 0.0f) usedEnergy = 0.0f;
+    float usedMoney = getBillingUsedMoney();
+    if (isnan(usedMoney) || isinf(usedMoney) || usedMoney < 0.0f) usedMoney = 0.0f;
+    if (usedMoney > 655.35f) usedMoney = 655.35f;
+    uint16_t costCents = (uint16_t)(usedMoney * 100.0f + 0.5f);
     for (int i = 0; i < 4; i++) {
         EEPROM.write(addr + i, (startTime >> (8 * (3 - i))) & 0xFF);
     }
@@ -1317,7 +1345,8 @@ void GPIOManager::recordBillingHistory() {
 }
 
 uint8_t GPIOManager::getBillingHistoryCount() {
-    return EEPROM.read(EEPROM_BILLING_HISTORY_COUNT_ADDR);
+    uint8_t c = EEPROM.read(EEPROM_BILLING_HISTORY_COUNT_ADDR);
+    return (c > EEPROM_BILLING_HISTORY_MAX) ? 0 : c;
 }
 
 GPIOManager::BillingRecord GPIOManager::getBillingHistory(uint8_t idx) {
@@ -1331,6 +1360,9 @@ GPIOManager::BillingRecord GPIOManager::getBillingHistory(uint8_t idx) {
     uint8_t e_buf[4];
     for (int i = 0; i < 4; i++) e_buf[i] = EEPROM.read(addr + 4 + i);
     memcpy(&rec.usedEnergyWh, e_buf, sizeof(float));
+    if (isnan(rec.usedEnergyWh) || isinf(rec.usedEnergyWh) || rec.usedEnergyWh < 0.0f) {
+        rec.usedEnergyWh = 0.0f;
+    }
     rec.costCents = (EEPROM.read(addr + 8) << 8) | EEPROM.read(addr + 9);
     return rec;
 }
@@ -1355,7 +1387,6 @@ void GPIOManager::reset() {
         EEPROM.write(addr + 2, 0);
         EEPROM.write(addr + 3, 0);
     }
-    EEPROM.commit();
 
     wifi_detect_enabled_ = false;
     memset(wifi_detect_target_, 0, sizeof(wifi_detect_target_));
@@ -1396,7 +1427,13 @@ void GPIOManager::reset() {
     for (int i = 0; i < EEPROM_BILLING_HISTORY_MAX * EEPROM_BILLING_RECORD_SIZE; i++) {
         EEPROM.write(EEPROM_BILLING_HISTORY_ADDR + i, 0);
     }
+    if (enable_pulse_active_) {
+        delay(RELAY_ENABLE_PULSE_MS + 2);
+        handleEnablePulse();
+    }
+    ESP.wdtFeed();
     EEPROM.commit();
+    ESP.wdtFeed();
 
     DBG_PRINTF("[GPIO] WiFi detect and billing reset to defaults\n");
 }
@@ -1539,7 +1576,7 @@ bool GPIOManager::isButtonAutoTimerEnabled() {
 
 void GPIOManager::setButtonAutoTimerEnabled(bool en) {
     EEPROM.write(EEPROM_BUTTON_AUTO_TIMER_ADDR, en ? 1 : 0);
-    EEPROM.commit();
+    requestEEPROMCommit();
 }
 
 bool GPIOManager::isButtonDetectEnabled() {
@@ -1548,7 +1585,7 @@ bool GPIOManager::isButtonDetectEnabled() {
 
 void GPIOManager::setButtonDetectEnabled(bool en) {
     EEPROM.write(EEPROM_BUTTON_DETECT_ADDR, en ? 1 : 0);
-    EEPROM.commit();
+    requestEEPROMCommit();
 }
 
 bool GPIOManager::isButtonDetectScanRequested() {
@@ -1615,22 +1652,40 @@ unsigned long GPIOManager::getWiFiDetectAutoInterval() {
 }
 
 void GPIOManager::requestEEPROMCommit() {
-    eeprom_dirty_ = true;
+    if (!eeprom_dirty_) {
+        eeprom_dirty_ = true;
+        eeprom_dirty_since_ = millis();
+    }
 }
 
-void GPIOManager::flushPendingEEPROM() {
+void GPIOManager::flushPendingEEPROM(bool force) {
     if (!eeprom_dirty_) return;
+    if (force) {
+        if (enable_pulse_active_) {
+            delay(RELAY_ENABLE_PULSE_MS + 2);
+            handleEnablePulse();
+        }
+        ESP.wdtFeed();
+        EEPROM.commit();
+        ESP.wdtFeed();
+        eeprom_last_commit_ = millis();
+        eeprom_dirty_ = false;
+        eeprom_dirty_since_ = 0;
+        return;
+    }
     if (enable_pulse_active_) return;
     // 避让 WiFi 扫描：扫描期间 WiFi 射频持续工作（150mA+），
     // 此时 commit 触发 flash 擦除（50-100mA/30ms）会叠加电流峰值，可能触发 BOD
     int8_t scanStatus = WiFi.scanComplete();
     if (scanStatus == WIFI_SCAN_RUNNING) return;
-    // P1: 避让 WiFi boost 期：16.5dBm 时电流 200-300mA，
-    // 此时 commit 会叠加电流峰值，可能触发 BOD
-    if (WiFiManager::isTxPowerBoosted()) return;
     unsigned long now = millis();
-    if (now - eeprom_last_commit_ < 5000) return;
+    // P1: 避让 WiFi boost 期（最多避让 15 秒，防止持续页面轮询导致 EEPROM 永久饿死丢失配置）
+    if (WiFiManager::isTxPowerBoosted() && (now - eeprom_dirty_since_ < 15000UL)) return;
+    if (now - eeprom_last_commit_ < 5000UL) return;
+    ESP.wdtFeed();
     EEPROM.commit();
+    ESP.wdtFeed();
     eeprom_last_commit_ = now;
     eeprom_dirty_ = false;
+    eeprom_dirty_since_ = 0;
 }

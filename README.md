@@ -2,7 +2,7 @@
 
 # 🔌 智能插排固件
 
-### ESP8266 Smart Power Strip Firmware · v5.10.21
+### ESP8266 Smart Power Strip Firmware · v5.10.23
 
 <img src="docs/screenshots/banner.svg" alt="Smart Power Strip Banner" width="640"/>
 
@@ -639,6 +639,7 @@ MIT License
 
 ## 版本历史
 
+- **v5.10.23** - 底层稳定性修复合集：**EEPROM 地址冲突修复**（`MDNS_ALWAYS` 219→144、`SY7T609_CALIB_FLAG` 212→145；拔除断电阈值与红灯开关地址集中到 config.h 统一管理，防止覆盖）；**UART0 串口冲突修复**（SY7T609 占用 UART0 时调试日志不再写 Serial，新增 `DBG_SERIAL_PRINTF`）；**mDNS/LLMNR responder 重写**（改用 UdpContext/netif 接口，遵循 RFC 6762/4795）；**拔除检测空载死区修复**（空载时芯片把功率钳到 0.0W 导致检测失效——改为 `p >= 0.0f` 参与判定，并用电压 >50V 排除未上电无效读数）；**Web JSON 字符串转义**（`jsonEscape`）；SY7T609 `delay` 分段喂狗（`delayWithWdt`）；WiFi 增加 `isConnecting()` 接口
 - **v5.10.21** - 24h 循环新增**生效星期**（周一至周日勾选，EEPROM 1006 位图，默认全周；只影响开启，跨午夜可完整走完）；新增**继电器动作持久化日志**（EEPROM 环形 24 条，掉电保留，每条含时间+动作+主副状态+原因标签：循环/倒计时/长通/拔除/计费/人来上电/按键/网页/启动，页面系统信息卡可查，`/api/relaylog`）；**功耗优化**：自适应 WiFi 休眠（空闲 5 分钟 MODEM_SLEEP，省约 50mA）、页面轮询自适应（隐藏即停/挂屏降频）、"保持局域网域名常醒"开关；**拔除检测**：循环上电后 10 秒宽限期，长通分支纳入「拔除断电」开关控制（此前无视开关）；**检测更新改三源并行**（jsDelivr 列表 / latest.json / GitHub API 实时源，2.5s 超时容错），一键升级按钮按检测结果门控；页面设备 IP 点按复制；时钟渲染 1s→30s；移除 302 缓存穿透与 `no-store` 响应头（恢复 bfcache，修复切回前台整页重载）；mDNS 补 AAAA/ANY/多问题应答（安卓方向兼容）
 - **v5.8.2** - 长通下拔除断电开关恢复可用：前端去掉主页开关的置灰与点击拦截（v5.7 遗留），显示真实状态；卡片副文案注明"长通下仅关副路"
 - **v5.8.1** - 名字解析修正：mDNS 标准查询（源端口 5353、ID=0）按 RFC 6762 应组播应答，此前只发单播会被 Windows/iOS 解析器忽略——改为组播+单播双发；新增 **LLMNR responder**（224.0.0.252:5355，应答单标签名 `power`）——Windows 无 Bonjour 时用 `http://power/` 访问（.local 的多标签解析 Windows 原生支持有限）；长通拔除检测废弃 EMA 均值差值方案（SY7T609 测总进线功率，主负载波动会污染均值导致漏报/误动作），改为复用拔除阈值配置：总功率低于阈值持续 5 秒 → 仅关从继电器，宁漏不误

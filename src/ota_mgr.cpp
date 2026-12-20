@@ -1,91 +1,61 @@
 #include "ota_mgr.h"
 #include "config.h"
 #include "wifi_mgr.h"
-#include <ESP8266mDNS.h>
 
 static bool ota_started = false;
 
 void OTAManager::init(const char* hostname, const char* password) {
+    String h = WiFiManager::getHostname();
+    const char* useHost = (h.length() > 0) ? h.c_str() : hostname;
+
     ArduinoOTA.setPort(OTA_PORT);
-    ArduinoOTA.setHostname(hostname);
+    ArduinoOTA.setHostname(useHost);
     ArduinoOTA.setPassword(password);
 
     ArduinoOTA.onStart([]() {
         String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
-        Serial.println("[OTA] Start updating " + type);
-        Serial.println("[OTA] Stopping AP mode to fix routing...");
-        WiFi.softAPdisconnect(true);
-        delay(100);
-        Serial.println("[OTA] AP mode stopped, STA only now");
+        DBG_SERIAL_PRINTF("[OTA] Start updating %s\n", type.c_str());
+        if (WiFi.getMode() & WIFI_AP) {
+            DBG_SERIAL_PRINTF("[OTA] Stopping AP mode during OTA...\n");
+            WiFi.softAPdisconnect(true);
+            delay(50);
+        }
     });
 
     ArduinoOTA.onEnd([]() {
-        Serial.println("\n[OTA] Complete, rebooting...");
+        DBG_SERIAL_PRINTF("\n[OTA] Complete, rebooting...\n");
     });
 
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        ESP.wdtFeed();
         static uint8_t last = 0;
         uint8_t pct = (total > 0) ? (progress * 100 / total) : 0;
         if (pct != last) {
-            Serial.printf("[OTA] Progress: %u%%\r", pct);
+            DBG_SERIAL_PRINTF("[OTA] Progress: %u%%\r", pct);
             last = pct;
         }
     });
 
     ArduinoOTA.onError([](ota_error_t error) {
-        Serial.printf("\n[OTA] Error[%u]: ", error);
-        switch (error) {
-            case OTA_AUTH_ERROR:
-                Serial.println("Auth Failed");
-                break;
-            case OTA_BEGIN_ERROR:
-                Serial.println("Begin Failed");
-                break;
-            case OTA_CONNECT_ERROR:
-                Serial.println("Connect Failed - AP mode may be interfering");
-                break;
-            case OTA_RECEIVE_ERROR:
-                Serial.println("Receive Failed");
-                break;
-            case OTA_END_ERROR:
-                Serial.println("End Failed");
-                break;
-            default:
-                Serial.println("Unknown Error");
-                break;
-        }
+        DBG_SERIAL_PRINTF("\n[OTA] Error[%u]\n", (unsigned)error);
     });
 
-    Serial.printf("[OTA] Configured (hostname: %s, port: %d)\n", hostname, OTA_PORT);
+    DBG_SERIAL_PRINTF("[OTA] Configured (hostname: %s, port: %d)\n", useHost, OTA_PORT);
 }
 
 void OTAManager::handle() {
     if (!ota_started) {
-        if (WiFi.status() == WL_CONNECTED) {
-            // STA 已连接：断开 AP 避免双模路由问题，再启动 OTA
-            if (WiFi.getMode() & WIFI_AP) {
-                Serial.println("[OTA] Disconnecting AP mode for reliable OTA...");
-                WiFi.softAPdisconnect(true);
-                delay(100);
-            }
-            // OTA 使用 WiFiManager 已启动的 mDNS，避免重复初始化冲突
-            ArduinoOTA.begin();
-            String ipStr = WiFi.localIP().toString();
-            Serial.printf("[OTA] Started on %s:%d (hostname: PowerStrip)\n", ipStr.c_str(), OTA_PORT);
-            Serial.printf("[OTA] Access via: PowerStrip.local or %s\n", ipStr.c_str());
-            ota_started = true;
-        } else if (WiFi.getMode() & WIFI_AP) {
-            ArduinoOTA.begin();
-            String ipStr = WiFi.softAPIP().toString();
-            Serial.printf("[OTA] Started in AP mode on %s:%d\n", ipStr.c_str(), OTA_PORT);
-            Serial.println("[OTA] WARNING: mDNS not available in AP mode, use IP directly");
+        if (WiFi.status() == WL_CONNECTED || (WiFi.getMode() & WIFI_AP)) {
+            // 关键修复：传入 false 禁止 ArduinoOTA 内部启动 core ESP8266mDNS (LEAmDNS)！
+            // 否则 LEAmDNS 会：
+            //   1. 抢占 UDP 5353 并广播错误域名，导致自研 MDNSResponder 的 power.local 绑定失败；
+            //   2. 在 lwIP SYS 上下文回调中调用 sendTimeout() 忙等，触发 Hardware Watchdog 重启！
+            ArduinoOTA.begin(false);
+            IPAddress ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP() : WiFi.softAPIP();
+            DBG_SERIAL_PRINTF("[OTA] Started on %s:%d (mDNS managed by MDNSResponder)\n",
+                ip.toString().c_str(), OTA_PORT);
             ota_started = true;
         } else {
-            static unsigned long last_warn = 0;
-            if (millis() - last_warn > 5000) {
-                Serial.println("[OTA] Waiting for WiFi before starting...");
-                last_warn = millis();
-            }
             return;
         }
     }

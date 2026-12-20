@@ -20,7 +20,7 @@ void factoryReset();
 
 void setup() {
     Serial.begin(115200);
-    delayMicroseconds(100000);
+    delay(100);
 
     // 全局初始化 EEPROM，避免各模块重复 begin/end 造成地址冲突
     EEPROM.begin(1024);
@@ -188,55 +188,72 @@ void loop() {
     if (in_cycle_grace) latch_low_since = 0;
 
     // 与普通模式保持一致：统一服从「拔除断电」开关（开关关闭时长通下也不做空载检测）
-    if (latch_slave_on && GPIOManager::isPowerOffEnabled() && !in_cycle_grace && SY7T609::isReady()) {
+    // 注意：空载时 SY7T609 死区会将功率置为 0.0W，因此必须允许 p >= 0.0f，并通过电压 > 50V 排除未上电/读数无效
+    static bool latch_low_active = false;
+    if (in_cycle_grace) {
+        latch_low_active = false;
+        latch_low_since = 0;
+    }
+    if (latch_slave_on && GPIOManager::isPowerOffEnabled() && !in_cycle_grace &&
+        SY7T609::isReady() && SY7T609::getVoltage() > 50.0f) {
         float p = SY7T609::getPower();
         float th = GPIOManager::getPowerOffThreshold();
-        // p > 0：计量未就绪/刚上电的 0 值不参与判定
-        if (p > 0 && p < th) {
-            if (latch_low_since == 0) latch_low_since = millis();
-            if (millis() - latch_low_since >= 5000UL) {
+        if (p >= 0.0f && p < th) {
+            if (!latch_low_active) {
+                latch_low_active = true;
+                latch_low_since = millis();
+            } else if (millis() - latch_low_since >= 5000UL) {
                 GPIOManager::setRelayReason(6);   // 6=拔除（长通模式空载关副）
                 GPIOManager::setRelaySlave(false);
                 DBG_PRINTF("[PowerOff] Latch: slave load removed (power %.2fW < %.2fW for 5s), slave OFF\n",
                     p, th);
+                latch_low_active = false;
                 latch_low_since = 0;
             }
         } else {
+            latch_low_active = false;
             latch_low_since = 0;
         }
     } else {
+        latch_low_active = false;
         latch_low_since = 0;
     }
 
-    // 非长通：原有拔除断电（功率低于阈值全关）
-    if (GPIOManager::isPowerOffEnabled() && !GPIOManager::isLatched() && !in_cycle_grace && SY7T609::isReady()) {
-        static int low_power_count = 0;
-        static bool monitoring = false;
+    // 非长通：原有拔除断电（先检测到有效负载 >= 阈值，随后连续 5 秒低于阈值包含 0W 死区 → 全关）
+    static bool nonlatch_monitoring = false;
+    static bool nonlatch_low_active = false;
+    static unsigned long nonlatch_low_since = 0;
+    if (GPIOManager::isPowerOffEnabled() && !GPIOManager::isLatched() && !in_cycle_grace &&
+        SY7T609::isReady() && SY7T609::getVoltage() > 50.0f &&
+        (GPIOManager::getRelayMaster() || GPIOManager::getRelaySlave())) {
         float power = SY7T609::getPower();
+        float th = GPIOManager::getPowerOffThreshold();
 
-        if (!monitoring && power > GPIOManager::getPowerOffThreshold()) {
-            monitoring = true;
-            low_power_count = 0;
+        if (!nonlatch_monitoring && power >= th) {
+            nonlatch_monitoring = true;
+            nonlatch_low_active = false;
         }
 
-        if (monitoring) {
-            if (power > 0 && power < GPIOManager::getPowerOffThreshold()) {
-                low_power_count++;
-                if (low_power_count >= 5) {
-GPIOManager::setRelayReason(6);  // 拔除断电
+        if (nonlatch_monitoring) {
+            if (power >= 0.0f && power < th) {
+                if (!nonlatch_low_active) {
+                    nonlatch_low_active = true;
+                    nonlatch_low_since = millis();
+                } else if (millis() - nonlatch_low_since >= 5000UL) {
+                    GPIOManager::setRelayReason(6);  // 拔除断电
                     GPIOManager::setRelays(false, false);
-                DBG_PRINTF("[PowerOff] Device removed, power %.2fW below %.2fW, relays OFF\n",
-                        power, GPIOManager::getPowerOffThreshold());
-                    monitoring = false;
-                    low_power_count = 0;
+                    DBG_PRINTF("[PowerOff] Device removed, power %.2fW below %.2fW for 5s, relays OFF\n",
+                        power, th);
+                    nonlatch_monitoring = false;
+                    nonlatch_low_active = false;
                 }
-            } else if (power >= GPIOManager::getPowerOffThreshold()) {
-                low_power_count = 0;
-            } else if (power < 0.1f) {
-                monitoring = false;
-                low_power_count = 0;
+            } else if (power >= th) {
+                nonlatch_low_active = false;
             }
         }
+    } else {
+        nonlatch_monitoring = false;
+        nonlatch_low_active = false;
     }
 
     // 计费供电检测（与拔除断电互斥）；长通模式下不可用
@@ -277,27 +294,32 @@ GPIOManager::setRelayReason(6);  // 拔除断电
     // WiFi 检测功能（人来开电）— 任何倒计时运行中完全暂停扫描（P0-C）
     // 倒计时结束后自动恢复，避免目标信号重现触发 setRelays 取消倒计时
     // 长通模式下人来上电不可用：跳过扫描，配置保留，关闭长通后自动恢复
+    static bool scan_in_progress = false;
+    static unsigned long scan_start_time = 0;
+    static unsigned long next_scan_time = 0;
+    static uint8_t lost_count = 0;
+    static bool target_present = false;
     if (GPIOManager::isWiFiDetectEnabled() && !GPIOManager::isLatched()) {
         bool in_countdown = GPIOManager::isTimerRunning();
-        static bool scan_in_progress = false;
-        static unsigned long scan_start_time = 0;
-        static unsigned long next_scan_time = 0;
-        static uint8_t lost_count = 0;
-        static bool target_present = false;
         unsigned long scanInterval = GPIOManager::getWiFiDetectScanInterval();
 
-        if (!in_countdown && !scan_in_progress && millis() > next_scan_time && !wifi_scan_active) {
+        if (!in_countdown && !scan_in_progress && (long)(millis() - next_scan_time) >= 0 && !wifi_scan_active) {
             if (WiFiManager::isConnected() && WiFi.status() == WL_CONNECTED) {
-                next_scan_time = millis() + 30000;
-                scan_start_time = millis();
-                wifi_scan_active = true;
-                wifi_scan_active_since = millis();
                 // 人来上电无需探测隐藏 SSID，关闭后可大幅缩短扫描时长，降低页面卡顿
                 ESP.wdtFeed();
-                WiFi.scanNetworks(true, false);
+                int8_t started = WiFi.scanNetworks(true, false);
                 ESP.wdtFeed();
-                scan_in_progress = true;
-                DBG_PRINTF("[WiFiDetect] Async scan started\n");
+                if (started == WIFI_SCAN_RUNNING) {
+                    next_scan_time = millis() + 30000;
+                    scan_start_time = millis();
+                    wifi_scan_active = true;
+                    wifi_scan_active_since = millis();
+                    scan_in_progress = true;
+                    DBG_PRINTF("[WiFiDetect] Async scan started\n");
+                } else {
+                    next_scan_time = millis() + 5000;
+                    DBG_PRINTF("[WiFiDetect] Async scan failed to start (%d)\n", started);
+                }
             }
         }
 
@@ -313,9 +335,11 @@ GPIOManager::setRelayReason(6);  // 拔除断电
                 String foundMac = "";
                 if (target.length() > 0 && n > 0) {
                     for (int i = 0; i < n && !found; i++) {
+                        // 禁止在遍历 WiFi.SSID(i) 时重入 WebConfigServer::handle()，
+                        // 否则 /api/scan 可能调用 WiFi.scanDelete() 导致释放后使用或栈溢出
                         if ((i & 3) == 0) {
                             yield();
-                            WebConfigServer::handle();
+                            ESP.wdtFeed();
                         }
                         int8_t rssi = WiFi.RSSI(i);
                         if (rssi < rssiThreshold) continue;
@@ -396,32 +420,40 @@ GPIOManager::setRelayReason(6);  // 拔除断电
                 scan_in_progress = false;
                 wifi_scan_active = false;
                 WiFi.scanDelete();
-                WebConfigServer::handle();
                 next_scan_time = millis() + scanInterval;
                 DBG_PRINTF("[WiFiDetect] Scan timeout\n");
             }
+        }
+    } else if (scan_in_progress) {
+        if (WiFi.scanComplete() >= 0 || millis() - scan_start_time > 15000) {
+            scan_in_progress = false;
+            wifi_scan_active = false;
+            WiFi.scanDelete();
         }
     }
 
     // 按键检测功能（锁定模式下物理按钮触发单次WiFi扫描）
     // 长通模式下同样不可用（属于人来上电体系）
-    if (GPIOManager::isButtonDetectScanRequested() && !GPIOManager::isLatched()) {
-        static bool btn_scan_in_progress = false;
-        static unsigned long btn_scan_start = 0;
-        static bool btn_scan_in_countdown = false;
-
-        if (!btn_scan_in_progress && !wifi_scan_active) {
+    static bool btn_scan_in_progress = false;
+    static unsigned long btn_scan_start = 0;
+    static bool btn_scan_in_countdown = false;
+    if ((GPIOManager::isButtonDetectScanRequested() || btn_scan_in_progress) && !GPIOManager::isLatched()) {
+        if (GPIOManager::isButtonDetectScanRequested() && !btn_scan_in_progress && !wifi_scan_active) {
             GPIOManager::clearButtonDetectScanRequested();
-            btn_scan_in_progress = true;
-            btn_scan_in_countdown = GPIOManager::isTimerRunning();
-            btn_scan_start = millis();
-            wifi_scan_active = true;
-            wifi_scan_active_since = millis();
             // 按钮触发单次扫描同样无需探测隐藏 SSID，避免页面卡顿
             ESP.wdtFeed();
-            WiFi.scanNetworks(true, false);
+            int8_t started = WiFi.scanNetworks(true, false);
             ESP.wdtFeed();
-            DBG_PRINTF("[ButtonDetect] One-shot scan started (in_countdown=%s)\n", btn_scan_in_countdown ? "yes" : "no");
+            if (started == WIFI_SCAN_RUNNING) {
+                btn_scan_in_progress = true;
+                btn_scan_in_countdown = GPIOManager::isTimerRunning();
+                btn_scan_start = millis();
+                wifi_scan_active = true;
+                wifi_scan_active_since = millis();
+                DBG_PRINTF("[ButtonDetect] One-shot scan started (in_countdown=%s)\n", btn_scan_in_countdown ? "yes" : "no");
+            } else {
+                DBG_PRINTF("[ButtonDetect] One-shot scan failed to start (%d)\n", started);
+            }
         }
 
         if (btn_scan_in_progress) {
@@ -436,8 +468,10 @@ GPIOManager::setRelayReason(6);  // 拔除断电
 
                 if (target.length() > 0 && n > 0) {
                     for (int i = 0; i < n; i++) {
-                        yield();
-                        WebConfigServer::handle();
+                        if ((i & 3) == 0) {
+                            yield();
+                            ESP.wdtFeed();
+                        }
                         int8_t rssi = WiFi.RSSI(i);
                         if (rssi < rssiThreshold) continue;
                         if (WiFi.SSID(i) == target) {
@@ -474,9 +508,14 @@ GPIOManager::setRelayReason(6);  // 拔除断电
                 btn_scan_in_progress = false;
                 wifi_scan_active = false;
                 WiFi.scanDelete();
-                WebConfigServer::handle();
                 DBG_PRINTF("[ButtonDetect] Scan timeout\n");
             }
+        }
+    } else if (btn_scan_in_progress) {
+        if (WiFi.scanComplete() >= 0 || millis() - btn_scan_start > 15000) {
+            btn_scan_in_progress = false;
+            wifi_scan_active = false;
+            WiFi.scanDelete();
         }
     }
 
@@ -539,18 +578,21 @@ static bool g_btn_wait_open = false; // WAIT_SECOND 目标：true=开主继电�
 
 void factoryReset() {
     DBG_PRINTF("[Button] Long press - factory reset\n");
+    ESP.wdtFeed();
     for (int i = 0; i < 1024; i++) {
-        if (i == EEPROM_SY7T609_ENABLED_ADDR) {
-            EEPROM.write(i, 1); // 电量检测默认开启
-        } else {
-            EEPROM.write(i, 0);
-        }
+        EEPROM.write(i, 0);
     }
-    EEPROM.commit();
+    // 保留出厂默认开启的配置项与当前布局版本号
+    EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, 1);
+    EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 1);
+    EEPROM.write(EEPROM_SYS_LOG_ENABLED_ADDR, 1);
+    EEPROM.write(EEPROM_RED_LED_ADDR, 1);
+    EEPROM.write(EEPROM_LAYOUT_VERSION_ADDR, EEPROM_LAYOUT_VERSION);
     // 重新初始化默认配置，确保各模块状态一致
     GPIOManager::reset();
     WiFiManager::reset();
     EnergyManager::reset();
+    ESP.wdtFeed();
     delay(100);
     ESP.restart();
 }

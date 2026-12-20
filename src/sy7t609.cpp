@@ -75,8 +75,20 @@ bool g_meter_enabled = false;
 #define SY7T609_READ_INTERVAL 1000
 #define SY7T609_STARTUP_DELAY_MS 2000
 #define SY7T609_INIT_RETRY_MAX 3
-#define SY7T609_INIT_RETRY_DELAY_MS 500
+#define SY7T609_INIT_RETRY_INTERVAL_MS 5000UL
 #define GPIO0_CHECK_TIMEOUT_MS 100
+
+static void delayWithWdt(uint32_t ms) {
+    unsigned long start = millis();
+    for (;;) {
+        unsigned long elapsed = millis() - start;
+        if (elapsed >= ms) break;
+        unsigned long rem = ms - elapsed;
+        delay(rem > 20 ? 20 : rem);
+        GPIOManager::handleEnablePulse();
+        ESP.wdtFeed();
+    }
+}
 
 // 寄存器地址、SSI 协议常量、校准常量统一来自 sy7t609_def.h
 // 以下为简短别名，保持本文件原有代码可读性
@@ -92,7 +104,7 @@ bool SY7T609::checkGPIO0ForFlashMode() {
     }
 
     pinMode(RELAY_MASTER_PIN, INPUT_PULLUP);
-    delayMicroseconds(50);
+    delayMicroseconds(500);
 
     bool isLow = (digitalRead(RELAY_MASTER_PIN) == LOW);
 
@@ -111,7 +123,7 @@ bool SY7T609::checkGPIO0ForFlashMode() {
         EEPROM.write(EEPROM_SY7T609_FLASH_MODE_ADDR, 0xAA);
         EEPROM.commit();
 
-        Serial.println("[SY7T609] Flash boot mode detected (GPIO0=LOW), Serial reserved for flashing");
+        DBG_SERIAL_PRINTF("[SY7T609] Flash boot mode detected (GPIO0=LOW), Serial reserved for flashing\n");
     }
 
     return flash_mode_;
@@ -223,22 +235,20 @@ bool SY7T609::readRegister(uint16_t addr, uint32_t* value) {
 
 bool SY7T609::initializeSY7T609() {
     if (init_retry_count_ >= SY7T609_INIT_RETRY_MAX) {
-        Serial.println("[SY7T609] Max initialization retries reached, giving up");
+        DBG_SERIAL_PRINTF("[SY7T609] Max initialization retries reached, giving up\n");
         return false;
     }
 
+    last_init_attempt_ = millis();
+
     if (!serial_) {
-        Serial.end();
-        Serial.begin(SY7T609_BAUD_RATE, SERIAL_8N1);
         Serial1.begin(115200);
         g_meter_enabled = true;
+        Serial.end();
+        Serial.begin(SY7T609_BAUD_RATE, SERIAL_8N1);
         serial_ = &Serial;
-        // 拆分 delay 并在期间喂狗，避免 setup 阶段触发 Hardware Watchdog
-        for (int i = 0; i < 2; i++) {
-            delay(50);
-            ESP.wdtFeed();
-            yield();
-        }
+        // 拆分 delay 并在期间喂狗，避免 setup/loop 阶段触发 Hardware Watchdog
+        delayWithWdt(100);
     }
 
     while (serial_->available()) {
@@ -246,30 +256,18 @@ bool SY7T609::initializeSY7T609() {
     }
 
     sendCommand(ADDR_COMMAND, CMD_REG_SOFT_RESET);
-    // 拆分 delay 并在期间喂狗，避免 setup 阶段触发 Hardware Watchdog
-    for (int i = 0; i < 2; i++) {
-        delay(50);
-        ESP.wdtFeed();
-        yield();
-    }
+    delayWithWdt(100);
 
     uint32_t version = 0;
     if (readRegister(0x0003, &version) && version != 0 && version != 0xFFFFFF) {
-        Serial.printf("[SY7T609] Chip connected, firmware: 0x%06X\n", version);
+        DBG_SERIAL_PRINTF("[SY7T609] Chip connected, firmware: 0x%06X\n", version);
         init_retry_count_ = 0;
         return true;
     } else {
-        Serial.println("[SY7T609] Chip not responding, will retry...");
         init_retry_count_++;
-        if (serial_) {
-            serial_ = nullptr;
-        }
-        // 拆分重试延迟并喂狗
-        for (int i = 0; i < SY7T609_INIT_RETRY_DELAY_MS / 50; i++) {
-            delay(50);
-            ESP.wdtFeed();
-            yield();
-        }
+        DBG_SERIAL_PRINTF("[SY7T609] Chip not responding (attempt %d/%d)\n",
+                          init_retry_count_, SY7T609_INIT_RETRY_MAX);
+        serial_ = nullptr;
         return false;
     }
 }
@@ -284,7 +282,7 @@ void SY7T609::init() {
         gpio0_checked_ = true;
         enabled_ = false;
         g_meter_enabled = false;
-        Serial.println("[SY7T609] Flash mode flag found in EEPROM, disabled");
+        DBG_SERIAL_PRINTF("[SY7T609] Flash mode flag found in EEPROM, disabled\n");
         return;
     }
 
@@ -295,16 +293,23 @@ void SY7T609::init() {
     }
 
     loadFromEEPROM();
-    g_meter_enabled = enabled_;
 
     if (enabled_) {
         initializeSY7T609();
     } else {
-        Serial.println("[SY7T609] Disabled (Serial reserved for flashing/debugging)");
+        g_meter_enabled = false;
+        DBG_SERIAL_PRINTF("[SY7T609] Disabled (Serial reserved for flashing/debugging)\n");
     }
 }
 
 void SY7T609::handle() {
+    // 若启动时计量芯片未应答，在主循环按间隔非阻塞重试，避免卡死 setup 或永久失效
+    if (enabled_ && !flash_mode_ && gpio0_checked_ && !serial_ && init_retry_count_ < SY7T609_INIT_RETRY_MAX) {
+        if (millis() - last_init_attempt_ >= SY7T609_INIT_RETRY_INTERVAL_MS) {
+            initializeSY7T609();
+        }
+        return;
+    }
     if (!canUseSerial()) return;
 
     // P3: 非阻塞状态机驱动，每次进 handle() 只推进一个状态，彻底消除 100ms 阻塞
@@ -489,25 +494,28 @@ bool SY7T609::isFlashMode() {
 }
 
 void SY7T609::setEnabled(bool enabled) {
-    if (flash_mode_) {
-        Serial.println("[SY7T609] Cannot enable in flash mode!");
-        return;
+    if (flash_mode_ && enabled) {
+        // 用户在 Web 端主动启用电表时，清除残留的 flash_mode 标志，避免误触发后永久锁死
+        flash_mode_ = false;
+        EEPROM.write(EEPROM_SY7T609_FLASH_MODE_ADDR, 0);
+        DBG_SERIAL_PRINTF("[SY7T609] Cleared flash mode flag by user request\n");
     }
 
     enabled_ = enabled;
-    g_meter_enabled = enabled;
     init_retry_count_ = 0;
+    fsm_state_ = FSM_IDLE;
     saveToEEPROM();
 
     if (enabled) {
         initializeSY7T609();
     } else {
+        g_meter_enabled = false;
         serial_ = nullptr;
         Serial1.end();
         Serial.end();
         Serial.begin(115200);
         ready_ = false;
-        Serial.println("[SY7T609] Disabled, debug back to Serial0");
+        DBG_SERIAL_PRINTF("[SY7T609] Disabled, debug back to Serial0\n");
     }
 }
 
@@ -518,19 +526,19 @@ void SY7T609::loadFromEEPROM() {
         enabled_ = true;
         EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, 1);
         EEPROM.commit();
-        Serial.println("[SY7T609] EEPROM uninitialized, default enabled");
+        DBG_SERIAL_PRINTF("[SY7T609] EEPROM uninitialized, default enabled\n");
     } else {
         enabled_ = (val == 1);
     }
     calibrated_ = (EEPROM.read(EEPROM_SY7T609_CALIB_FLAG_ADDR) == EEPROM_SY7T609_CALIB_MAGIC);
-    Serial.printf("[SY7T609] Loaded from EEPROM: %s, calibrated: %s\n",
-                  enabled_ ? "enabled" : "disabled", calibrated_ ? "yes" : "no");
+    DBG_SERIAL_PRINTF("[SY7T609] Loaded from EEPROM: %s, calibrated: %s\n",
+                      enabled_ ? "enabled" : "disabled", calibrated_ ? "yes" : "no");
 }
 
 void SY7T609::saveToEEPROM() {
     EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, enabled_ ? 1 : 0);
     EEPROM.commit();
-    Serial.printf("[SY7T609] Saved to EEPROM: %s\n", enabled_ ? "enabled" : "disabled");
+    DBG_SERIAL_PRINTF("[SY7T609] Saved to EEPROM: %s\n", enabled_ ? "enabled" : "disabled");
 }
 
 // ============================================================================
@@ -541,26 +549,25 @@ void SY7T609::saveToEEPROM() {
 
 bool SY7T609::saveCalibration() {
     if (!ready_ || !canUseSerial()) {
-        Serial.println(F("[SY7T609] saveCalibration: not ready"));
+        DBG_SERIAL_PRINTF("[SY7T609] saveCalibration: not ready\n");
         return false;
     }
     // 发送 SAVE_TO_FLASH 命令，将当前寄存器值保存到芯片内部 flash
     if (!sendCommand(ADDR_COMMAND, CMD_REG_SAVE_TO_FLASH)) {
-        Serial.println(F("[SY7T609] saveCalibration: sendCommand failed"));
+        DBG_SERIAL_PRINTF("[SY7T609] saveCalibration: sendCommand failed\n");
         return false;
     }
-    delay(120);  // 保存到 flash 需要 ~100ms
-    ESP.wdtFeed();
-    Serial.println(F("[SY7T609] Calibration saved to flash"));
+    delayWithWdt(120);  // 保存到 flash 需要 ~100ms
+    DBG_SERIAL_PRINTF("[SY7T609] Calibration saved to flash\n");
     return true;
 }
 
 bool SY7T609::resetCalibration() {
     if (!ready_ || !canUseSerial()) {
-        Serial.println(F("[SY7T609] resetCalibration: not ready"));
+        DBG_SERIAL_PRINTF("[SY7T609] resetCalibration: not ready\n");
         return false;
     }
-    Serial.println(F("[SY7T609] Resetting calibration to factory defaults..."));
+    DBG_SERIAL_PRINTF("[SY7T609] Resetting calibration to factory defaults...\n");
 
     // 写入原厂默认校准常量到芯片寄存器
     struct { uint16_t addr; uint32_t value; const char* name; } calib_table[] = {
@@ -581,13 +588,12 @@ bool SY7T609::resetCalibration() {
 
     for (int i = 0; i < table_size; i++) {
         if (!sendCommand(calib_table[i].addr, calib_table[i].value)) {
-            Serial.printf("[SY7T609] Failed to write %s\n", calib_table[i].name);
+            DBG_SERIAL_PRINTF("[SY7T609] Failed to write %s\n", calib_table[i].name);
             return false;
         }
-        delay(10);
-        ESP.wdtFeed();  // 防止看门狗复位
+        delayWithWdt(10);
     }
-    delay(50);
+    delayWithWdt(50);
 
     // 保存到芯片 flash
     bool ok = saveCalibration();
@@ -596,84 +602,79 @@ bool SY7T609::resetCalibration() {
         calibrated_ = false;
         EEPROM.write(EEPROM_SY7T609_CALIB_FLAG_ADDR, 0);
         EEPROM.commit();
-        Serial.println(F("[SY7T609] Calibration reset complete, power source: V*I"));
+        DBG_SERIAL_PRINTF("[SY7T609] Calibration reset complete, power source: V*I\n");
     }
     return ok;
 }
 
 bool SY7T609::calibrateVoltage(float realV) {
     if (!ready_ || !canUseSerial()) {
-        Serial.println(F("[SY7T609] calibrateVoltage: not ready"));
+        DBG_SERIAL_PRINTF("[SY7T609] calibrateVoltage: not ready\n");
         return false;
     }
     if (realV <= 0 || realV > 300) {
-        Serial.printf("[SY7T609] calibrateVoltage: invalid voltage %.2f\n", realV);
+        DBG_SERIAL_PRINTF("[SY7T609] calibrateVoltage: invalid voltage %.2f\n", realV);
         return false;
     }
     // VRMS_TARGET 单位为 mV，24bit 无符号
     uint32_t target = static_cast<uint32_t>(realV * 1000.0f) & 0xFFFFFF;
-    Serial.printf("[SY7T609] Calibrating voltage, target=%.2fV (0x%06X)\n", realV, target);
+    DBG_SERIAL_PRINTF("[SY7T609] Calibrating voltage, target=%.2fV (0x%06X)\n", realV, target);
 
     // 1. 写入校准目标值
     if (!sendCommand(ADDR_VRMS_TARGET, target)) return false;
-    delay(20);
-    ESP.wdtFeed();
+    delayWithWdt(20);
 
     // 2. 发送电压自动校准命令
     if (!sendCommand(ADDR_COMMAND, CMD_REG_CALIBRATION_VOLTAGE)) return false;
-    delay(500);  // 自动校准需要较长时间收敛
-    ESP.wdtFeed();
+    delayWithWdt(500);  // 自动校准需要较长时间收敛
 
     // 3. 保存到芯片 flash
     if (!saveCalibration()) return false;
     calibrated_ = true;
     EEPROM.write(EEPROM_SY7T609_CALIB_FLAG_ADDR, EEPROM_SY7T609_CALIB_MAGIC);
     EEPROM.commit();
-    Serial.println(F("[SY7T609] Calibration flag set, power source: chip active power"));
+    DBG_SERIAL_PRINTF("[SY7T609] Calibration flag set, power source: chip active power\n");
     return true;
 }
 
 bool SY7T609::calibrateCurrent(float realA) {
     if (!ready_ || !canUseSerial()) {
-        Serial.println(F("[SY7T609] calibrateCurrent: not ready"));
+        DBG_SERIAL_PRINTF("[SY7T609] calibrateCurrent: not ready\n");
         return false;
     }
     if (realA <= 0 || realA > 100) {
-        Serial.printf("[SY7T609] calibrateCurrent: invalid current %.3f\n", realA);
+        DBG_SERIAL_PRINTF("[SY7T609] calibrateCurrent: invalid current %.3f\n", realA);
         return false;
     }
     // IRMS_TARGET 单位为 mA，24bit 无符号
     uint32_t target = static_cast<uint32_t>(realA * 1000.0f) & 0xFFFFFF;
-    Serial.printf("[SY7T609] Calibrating current, target=%.3fA (0x%06X)\n", realA, target);
+    DBG_SERIAL_PRINTF("[SY7T609] Calibrating current, target=%.3fA (0x%06X)\n", realA, target);
 
     // 1. 写入校准目标值
     if (!sendCommand(ADDR_IRMS_TARGET, target)) return false;
-    delay(20);
-    ESP.wdtFeed();
+    delayWithWdt(20);
 
     // 2. 发送电流自动校准命令
     if (!sendCommand(ADDR_COMMAND, CMD_REG_CALIBRATION_CURRENT)) return false;
-    delay(500);
-    ESP.wdtFeed();
+    delayWithWdt(500);
 
     // 3. 保存到芯片 flash
     if (!saveCalibration()) return false;
     calibrated_ = true;
     EEPROM.write(EEPROM_SY7T609_CALIB_FLAG_ADDR, EEPROM_SY7T609_CALIB_MAGIC);
     EEPROM.commit();
-    Serial.println(F("[SY7T609] Calibration flag set, power source: chip active power"));
+    DBG_SERIAL_PRINTF("[SY7T609] Calibration flag set, power source: chip active power\n");
     return true;
 }
 
 bool SY7T609::clearEnergyCounter() {
     if (!ready_ || !canUseSerial()) {
-        Serial.println(F("[SY7T609] clearEnergyCounter: not ready"));
+        DBG_SERIAL_PRINTF("[SY7T609] clearEnergyCounter: not ready\n");
         return false;
     }
     if (!sendCommand(ADDR_COMMAND, CMD_REG_CLEAR_ENGERGY_COUNTERS)) return false;
-    delay(50);
-    ESP.wdtFeed();
-    Serial.println(F("[SY7T609] Energy counter cleared"));
+    delayWithWdt(50);
+    DBG_SERIAL_PRINTF("[SY7T609] Energy counter cleared\n");
     return true;
 }
 

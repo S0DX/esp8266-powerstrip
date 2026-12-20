@@ -1,7 +1,7 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-#define VERSION "5.10.22"
+#define VERSION "5.10.23"
 
 // GPIO 分配（根据 cmpower 原理图）
 #define BUTTON_PIN              4       // 按钮
@@ -34,12 +34,13 @@
 #define EEPROM_BUTTON_AUTO_TIMER_ADDR 511
 // 24h 循环触发上电后的拔除检测宽限期：期间空载不关，留时间给负载启动
 #define CYCLE_PLUG_GRACE_MS  (10UL * 1000UL)         // 10 秒
-#define EEPROM_MDNS_ALWAYS_ADDR 219  // 1 byte: 1=保持局域网域名常醒（WiFi 不休眠，放弃省电）
+#define EEPROM_MDNS_ALWAYS_ADDR 144  // 1 byte: 1/0xFF=保持局域网域名常醒, 0=允许省电休眠（原 219 与 WIFIDETECT_TARGET 冲突已迁移）
 #define EEPROM_BUTTON_DETECT_ADDR 254
 
 // 倒计时定时器 EEPROM（原定义于 gpio_mgr.cpp，统一迁移到此处）
 #define EEPROM_TIMER_ENABLED_ADDR  201  // 1 byte: 0=禁用, 1=启用
 #define EEPROM_TIMER_DURATION_ADDR 202  // 1 byte: 小时数 1-24（旧格式，保留用于迁移）
+#define EEPROM_RED_LED_ADDR        203  // 1 byte: 0=禁用, 非0=启用（默认开启）
 #define EEPROM_TIMER_VERSION_ADDR  195  // 1 byte: 0x54 表示已迁移到分钟格式
 #define EEPROM_TIMER_VERSION_MAGIC 0x54
 #define EEPROM_TIMER_DURATION_MIN_ADDR 196  // 2 bytes (196-197): uint16_t 总分钟数 1-1440
@@ -80,8 +81,12 @@
 // SY7T609 电量检测 EEPROM
 #define EEPROM_SY7T609_ENABLED_ADDR       210  // 1 byte: 0=禁用, 1=启用
 #define EEPROM_SY7T609_FLASH_MODE_ADDR    211  // 1 byte: 0xAA=flash 模式
-#define EEPROM_SY7T609_CALIB_FLAG_ADDR    212  // 1 byte: 0x43='C' 已完成校准（功率改用芯片有功功率）
+#define EEPROM_SY7T609_CALIB_FLAG_ADDR    145  // 1 byte: 0x43='C' 已完成校准（原 212 与 POWER_OFF_ENABLED 冲突已迁移）
 #define EEPROM_SY7T609_CALIB_MAGIC        0x43
+
+// 拔除断电 EEPROM（原定义于 gpio_mgr.cpp，统一集中至此防冲突）
+#define EEPROM_POWER_OFF_ENABLED_ADDR     212  // 1 byte: 0=禁用, 1=启用
+#define EEPROM_POWER_OFF_THRESHOLD_ADDR   213  // 1 byte: W*100 (10-100)
 
 // 计费供电 EEPROM 存储区域（214-217, 290-387）
 #define EEPROM_BILLING_ENABLED_ADDR        214  // 1 byte
@@ -140,15 +145,18 @@
 #define NTP_SERVER_3             "time.nist.gov"
 
 // 调试输出宏：SY7T609 启用时输出到 Serial1（GPIO2），否则输出到 Serial（GPIO1）
-// 注意：SY7T609 类使用前需包含 #include "sy7t609.h"
+// 严禁在 g_meter_enabled==true 时直接写 Serial（UART0 9600bps 连接 SY7T609 计量芯片）
 #include "log_buffer.h"
 extern bool g_meter_enabled;
-#define DBG_PRINTF(fmt, ...) do { \
+#define DBG_SERIAL_PRINTF(fmt, ...) do { \
     if (g_meter_enabled) { \
         Serial1.printf(fmt, ##__VA_ARGS__); \
     } else { \
         Serial.printf(fmt, ##__VA_ARGS__); \
     } \
+} while(0)
+#define DBG_PRINTF(fmt, ...) do { \
+    DBG_SERIAL_PRINTF(fmt, ##__VA_ARGS__); \
     log_buffer_printf(fmt, ##__VA_ARGS__); \
 } while(0)
 

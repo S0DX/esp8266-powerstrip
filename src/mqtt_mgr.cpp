@@ -27,10 +27,14 @@ void MQTTManager::requestPublish() {
 
 void MQTTManager::init() {
     loadConfig();
+    // 限制 TCP 与 MQTT 握手超时为 2 秒（默认 15+5=20 秒），避免代理不可达时长时间阻塞主循环/看门狗
+    wifiClient_.setTimeout(2000);
+    client_.setSocketTimeout(2);
     client_.setCallback(onMessage);
 }
 
 static void migrateMqttConfig() {
+    if (EEPROM.read(EEPROM_LAYOUT_VERSION_ADDR) == EEPROM_LAYOUT_VERSION) return;
     uint8_t oldMagic = EEPROM.read(EEPROM_MQTT_MAGIC_ADDR_OLD);
     if (oldMagic != EEPROM_MQTT_MAGIC) return;
 
@@ -44,7 +48,7 @@ static void migrateMqttConfig() {
     for (int i = 0; i < 20; i++) EEPROM.write(EEPROM_MQTT_PASS_ADDR + i, EEPROM.read(372 + i));
     EEPROM.write(EEPROM_MQTT_MAGIC_ADDR_OLD, 0); // 擦除旧 magic
     EEPROM.commit();
-    Serial.println("[MQTT] Migrated config to new EEPROM layout");
+    DBG_SERIAL_PRINTF("[MQTT] Migrated config to new EEPROM layout\n");
 }
 
 void MQTTManager::loadConfig() {
@@ -91,7 +95,7 @@ void MQTTManager::loadConfig() {
     
     if (config_.enabled && strlen(config_.server) > 0) {
         client_.setServer(config_.server, config_.port);
-        Serial.printf("[MQTT] Config loaded. Server: %s:%d\n", config_.server, config_.port);
+        DBG_SERIAL_PRINTF("[MQTT] Config loaded. Server: %s:%d\n", config_.server, config_.port);
     }
 }
 
@@ -107,7 +111,7 @@ void MQTTManager::saveConfig(const MQTTConfig& config) {
     for (int i=0; i<20; i++) EEPROM.write(EEPROM_MQTT_PASS_ADDR + i, i < (int)strlen(config.password) ? config.password[i] : 0);
 
     GPIOManager::requestEEPROMCommit();  // 延迟提交，由主循环统一调度
-    Serial.println("[MQTT] Config saved.");
+    DBG_SERIAL_PRINTF("[MQTT] Config saved.\n");
     
     client_.disconnect();
     if (config_.enabled && strlen(config_.server) > 0) {
@@ -125,8 +129,11 @@ bool MQTTManager::isConnected() {
 
 void MQTTManager::connect() {
     if (!config_.enabled || strlen(config_.server) == 0) return;
-    
-    Serial.printf("[MQTT] Connecting to %s...\n", config_.server);
+
+    // 避免连接阻塞前继电器使能脉冲尚未释放
+    GPIOManager::handleEnablePulse();
+    ESP.wdtFeed();
+    DBG_SERIAL_PRINTF("[MQTT] Connecting to %s...\n", config_.server);
     String clientId = "PowerStrip-" + String(ESP.getChipId(), HEX);
     
     bool result = false;
@@ -135,13 +142,14 @@ void MQTTManager::connect() {
     } else {
         result = client_.connect(clientId.c_str());
     }
+    ESP.wdtFeed();
     
     if (result) {
-        Serial.println("[MQTT] Connected!");
+        DBG_SERIAL_PRINTF("[MQTT] Connected!\n");
         client_.subscribe("PowerStrip/set/relay");
         publishStatus();
     } else {
-        Serial.printf("[MQTT] Connect failed, rc=%d\n", client_.state());
+        DBG_SERIAL_PRINTF("[MQTT] Connect failed, rc=%d\n", client_.state());
     }
 }
 
@@ -151,7 +159,7 @@ void MQTTManager::onMessage(char* topic, byte* payload, unsigned int length) {
         msg += (char)payload[i];
     }
     
-    Serial.printf("[MQTT] Received on %s: %s\n", topic, msg.c_str());
+    DBG_SERIAL_PRINTF("[MQTT] Received on %s: %s\n", topic, msg.c_str());
     
     if (String(topic) == "PowerStrip/set/relay") {
         if (msg == "on") {

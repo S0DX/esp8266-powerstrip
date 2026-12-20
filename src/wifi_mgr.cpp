@@ -18,9 +18,11 @@ bool WiFiManager::ap_closed_by_auto_ = false;
 bool WiFiManager::tx_power_limited_ = false;
 unsigned long WiFiManager::sta_connected_time_ = 0;
 unsigned long WiFiManager::last_sleep_update_ = 0;
+unsigned long WiFiManager::last_rssi_check_ = 0;
+unsigned long WiFiManager::last_idle_retry_ = 0;
 WiFiSleepType WiFiManager::current_sleep_mode_ = WIFI_NONE_SLEEP;
 unsigned long WiFiManager::last_activity_ms_ = 0;
-bool WiFiManager::mdns_always_ = false;
+bool WiFiManager::mdns_always_ = true;
 // P1: 动态功率提升状态
 float WiFiManager::current_tx_power_ = 14.0f;          // 默认 14dBm
 unsigned long WiFiManager::power_boost_until_ = 0;      // 0=未提升
@@ -38,6 +40,7 @@ static String ap_ssid_ = "PowerStrip";
 #define EEPROM_SIZE          1024
 #define WIFI_CONNECT_TIMEOUT 8000
 #define RECONNECT_INTERVAL   5000
+#define IDLE_RETRY_INTERVAL  60000
 #define MAX_RECONNECT_ATTEMPTS 3
 
 void WiFiManager::init() {
@@ -45,27 +48,31 @@ void WiFiManager::init() {
 
     // 读取 STA 连接后自动关闭 AP 开关（默认不启用）
     auto_close_ap_ = (EEPROM.read(EEPROM_AUTO_CLOSE_AP_ADDR) == 0x01);
-    mdns_always_ = (EEPROM.read(EEPROM_MDNS_ALWAYS_ADDR) == 0x01);
+    // 保持局域网域名常醒（默认启用，未初始化 0xFF 或 0x01 均为启用，仅显式写入 0x00 时关闭）
+    // 确保 power.local 开箱即可稳定解析，不被 MODEM_SLEEP 丢组播包阻塞
+    mdns_always_ = (EEPROM.read(EEPROM_MDNS_ALWAYS_ADDR) != 0x00);
     ap_closed_by_auto_ = false;
     sta_connected_time_ = 0;
+    last_activity_ms_ = millis();
+    last_rssi_check_ = 0;
+    last_idle_retry_ = 0;
 
     // 读取 WiFi 发射功率限制开关（默认不限制）
     tx_power_limited_ = (EEPROM.read(EEPROM_WIFI_TX_POWER_LIMIT_ADDR) == 0x01);
 
-    // 设置 DHCP 主机名：多数家用路由器会把该名称注册进本地 DNS，
-    // 安卓浏览器不支持 .local（mDNS）解析，但可通过 http://power 或 power.lan 访问
-    WiFi.hostname("power");
+    // 设置 DHCP 主机名：与 mDNS 自定义域名保持一致（默认 power）
+    String host = getHostname();
+    WiFi.hostname(host);
     WiFi.mode(WIFI_AP_STA);
-    // 默认启用 MODEM_SLEEP，后续根据 AP 客户端连接状态动态调整
-    WiFi.setSleepMode(WIFI_MODEM_SLEEP);
-    current_sleep_mode_ = WIFI_MODEM_SLEEP;
+    // 启动阶段保持 NONE_SLEEP，后续统一由 updateSleepMode 协调
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    current_sleep_mode_ = WIFI_NONE_SLEEP;
     // 关闭 SDK 自动连接与持久化，避免后台自动写 flash/重连与手动逻辑冲突导致看门狗卡死
     WiFi.setAutoConnect(false);
     WiFi.persistent(false);
-    // 启动功率 14dBm：确保能连上路由器（8dBm 在隔墙场景信号太弱导致 TCP 频繁重传）
-    // BOD 风险通过 flushPendingEEPROM 避让 WiFi 扫描 + EnergyManager 延迟提交来缓解
-    // 连接后由 computeTargetTxPower 根据信号强度动态调整
+    // 启动功率 14dBm：确保能连上路由器
     WiFi.setOutputPower(14.0);
+    current_tx_power_ = 14.0f;
 
     // 读取 AP 密码
     String apPass = getAPPassword();
@@ -85,43 +92,41 @@ void WiFiManager::init() {
     // 初始化 LED 状态
     GPIOManager::setRedMode(GPIOManager::LED_BLINK);
 
-    Serial.printf("[WiFi] AP started: %s (SSID: %s)%s\n",
+    DBG_SERIAL_PRINTF("[WiFi] AP started: %s (SSID: %s, host: %s)%s\n",
         WiFi.softAPIP().toString().c_str(),
         ap_ssid_.c_str(),
+        host.c_str(),
         apPass.length() >= 8 ? " (password protected)" : " (open)");
 
     // mDNS responder 立即启动：AP-only 配网场景下 power.local 也能解析；
-    // STA 连接成功后的 rebind 由 handle() 的周期重绑逻辑自动完成
+    // STA 连接成功后的 rebind 由 handle() 触发
     startMDNS();
 
     // 仅标记待连接，实际连接在 handle() 中进行，避免阻塞 AP 响应
     if (loadConfig()) {
-        Serial.printf("[WiFi] Loaded config for SSID: %s\n", saved_ssid_);
+        DBG_SERIAL_PRINTF("[WiFi] Loaded config for SSID: %s\n", saved_ssid_);
         state_ = STATE_CONNECTING;
         connection_start_time_ = millis();
         is_connecting_ = true;
         sta_connect_pending_ = true;  // 标记待连接，在 handle() 中处理
     } else {
-        Serial.println("[WiFi] No saved config, AP only mode");
+        DBG_SERIAL_PRINTF("[WiFi] No saved config, AP only mode\n");
         state_ = STATE_IDLE;
-        GPIOManager::setRedMode(GPIOManager::LED_OFF);  // 无配置不敌错
+        GPIOManager::setRedMode(GPIOManager::LED_OFF);
     }
 }
 
 // 根据 RSSI 计算目标发射功率，加入滞回（hysteresis）避免在阈值边界抖动
-// 当前功率较高时，需要信号明显改善才降级；当前功率较低时，信号明显恶化才升级
 static float computeTargetTxPower(int rssi, float current_power, bool limited) {
     const int HYSTERESIS_DB = 3;
-    // 未限制模式恢复 14dBm；限制模式最弱档 12dBm（10dBm 在隔墙场景信号弱
-    // 导致 TCP 重传和页面加载失败，上调折中省电与稳定）
     float max_weak = limited ? 12.0f : 14.0f;
 
     if (current_power <= 4.0f) {
-        // 当前 4dBm：RSSI 变差到 -43 以下才升功率
+        // 当前 4dBm：RSSI 变差到 -43 以下才升功率，变差到 -63 以下直接升到最高档
+        if (rssi <= -60 - HYSTERESIS_DB) {
+            return max_weak;
+        }
         if (rssi <= -40 - HYSTERESIS_DB) {
-            if (rssi <= -60 + HYSTERESIS_DB) {
-                return max_weak;
-            }
             return 8.0f;
         }
         return 4.0f;
@@ -134,11 +139,11 @@ static float computeTargetTxPower(int rssi, float current_power, bool limited) {
         }
         return 8.0f;
     } else {
-        // 当前 14/10dBm：RSSI 变好到 -57 以上才降级
+        // 当前 12/14dBm：RSSI 变好到 -57 以上才降级，变好到 -37 以上降到 4dBm
+        if (rssi > -40 + HYSTERESIS_DB) {
+            return 4.0f;
+        }
         if (rssi > -60 + HYSTERESIS_DB) {
-            if (rssi > -40 - HYSTERESIS_DB) {
-                return 4.0f;
-            }
             return 8.0f;
         }
         return max_weak;
@@ -151,8 +156,9 @@ void WiFiManager::handle() {
     // 处理待连接的 STA 连接（非阻塞）
     if (sta_connect_pending_) {
         sta_connect_pending_ = false;
+        WiFi.hostname(getHostname());
         WiFi.begin(saved_ssid_, saved_password_);
-        Serial.printf("[WiFi] Starting STA connection to: %s\n", saved_ssid_);
+        DBG_SERIAL_PRINTF("[WiFi] Starting STA connection to: %s\n", saved_ssid_);
         yield();  // 让出 CPU，确保 WiFi.begin() 能正常执行
     }
 
@@ -163,15 +169,19 @@ void WiFiManager::handle() {
     MDNSResponder::handle();
 
     if (state_ == STATE_CONNECTED) {
-        int rssi = WiFi.RSSI();
-        // P1: boost 期间不调整功率（保持高功率），由 handleTxPowerTimeout 负责恢复
-        if (power_boost_until_ == 0) {
-            float target_power = computeTargetTxPower(rssi, current_tx_power_, tx_power_limited_);
-            // 只在目标功率变化时才调用，避免每循环都重配射频
-            if (target_power != current_tx_power_) {
-                WiFi.setOutputPower(target_power);
-                current_tx_power_ = target_power;
-                Serial.printf("[WiFi] TX power adjusted to %.1fdBm (RSSI %d)\n", target_power, rssi);
+        unsigned long now = millis();
+        // 每 5 秒检查一次 RSSI，避免每毫秒高频调用 SDK wifi_station_get_rssi()
+        if (power_boost_until_ == 0 && (now - last_rssi_check_ >= 5000)) {
+            last_rssi_check_ = now;
+            int rssi = WiFi.RSSI();
+            // 过滤 SDK 异常返回值（如扫描/断开瞬间返回 31 或 0）
+            if (rssi < 0 && rssi >= -100) {
+                float target_power = computeTargetTxPower(rssi, current_tx_power_, tx_power_limited_);
+                if (target_power != current_tx_power_) {
+                    WiFi.setOutputPower(target_power);
+                    current_tx_power_ = target_power;
+                    DBG_SERIAL_PRINTF("[WiFi] TX power adjusted to %.1fdBm (RSSI %d)\n", target_power, rssi);
+                }
             }
         }
 
@@ -179,7 +189,7 @@ void WiFiManager::handle() {
         if (auto_close_ap_ && !ap_closed_by_auto_) {
             if (sta_connected_time_ == 0) {
                 sta_connected_time_ = millis();
-                Serial.println("[WiFi] Auto-close AP timer started (5 min window)");
+                DBG_SERIAL_PRINTF("[WiFi] Auto-close AP timer started (5 min window)\n");
             } else if (millis() - sta_connected_time_ >= 300000) {
                 stopAP();
             }
@@ -193,25 +203,26 @@ void WiFiManager::handle() {
                 is_connecting_ = false;
                 connection_failures_ = 0;
                 sta_connected_time_ = millis();
-                Serial.printf("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+                noteActivity();
+                DBG_SERIAL_PRINTF("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
                 GPIOManager::setRedMode(GPIOManager::LED_OFF);
                 TimeManager::onNetworkUp();  // 联网成功：触发 NTP 自动校时
                 startMDNS();
-                // 自适应功率调整会在 handle() 中自动执行
             } else if (millis() - connection_start_time_ > WIFI_CONNECT_TIMEOUT) {
-                Serial.println("[WiFi] Connection timeout");
+                DBG_SERIAL_PRINTF("[WiFi] Connection timeout\n");
                 is_connecting_ = false;
                 connection_failures_++;
                 if (connection_failures_ >= MAX_RECONNECT_ATTEMPTS) {
-                    Serial.println("[WiFi] Max reconnect attempts reached, giving up");
+                    DBG_SERIAL_PRINTF("[WiFi] Max reconnect attempts reached, will retry periodically\n");
                     state_ = STATE_IDLE;
+                    last_idle_retry_ = millis();
                     GPIOManager::setRedMode(GPIOManager::LED_BLINK);
                 } else {
-                    Serial.printf("[WiFi] Will retry... attempt %d/%d\n", connection_failures_ + 1, MAX_RECONNECT_ATTEMPTS);
+                    DBG_SERIAL_PRINTF("[WiFi] Will retry... attempt %d/%d\n", connection_failures_ + 1, MAX_RECONNECT_ATTEMPTS);
                     state_ = STATE_DISCONNECTED;
                     last_reconnect_attempt_ = millis();
                 }
-                yield();  // 超时处理后让出 CPU
+                yield();
             }
             break;
 
@@ -219,12 +230,12 @@ void WiFiManager::handle() {
             if (WiFi.status() != WL_CONNECTED) {
                 state_ = STATE_DISCONNECTED;
                 last_reconnect_attempt_ = millis();
-                Serial.println("[WiFi] Disconnected!");
+                DBG_SERIAL_PRINTF("[WiFi] Disconnected!\n");
                 GPIOManager::setRedMode(GPIOManager::LED_BLINK);
                 TimeManager::onNetworkDown();  // 离线：本地时钟继续走，允许浏览器校时
+                // 仅重绑而非 stop，确保 AP 模式下的 power.local 持续可用
                 if (mdns_started_) {
-                    MDNSResponder::stop();
-                    mdns_started_ = false;
+                    MDNSResponder::rebind();
                 }
             }
             break;
@@ -234,27 +245,27 @@ void WiFiManager::handle() {
                 state_ = STATE_CONNECTED;
                 connection_failures_ = 0;
                 sta_connected_time_ = millis();
+                noteActivity();
                 GPIOManager::setRedMode(GPIOManager::LED_OFF);
-                Serial.printf("[WiFi] Reconnected! IP: %s\n", WiFi.localIP().toString().c_str());
+                DBG_SERIAL_PRINTF("[WiFi] Reconnected! IP: %s\n", WiFi.localIP().toString().c_str());
+                TimeManager::onNetworkUp();
                 startMDNS();
             } else if (ap_closed_by_auto_) {
                 // AP 之前被自动关闭，现在 STA 断开，恢复 AP 以便重新配网
                 restartAP();
             } else if (millis() - last_reconnect_attempt_ > RECONNECT_INTERVAL) {
                 if (connection_failures_ < MAX_RECONNECT_ATTEMPTS) {
-                    Serial.printf("[WiFi] Attempting reconnect %d/%d...\n", connection_failures_ + 1, MAX_RECONNECT_ATTEMPTS);
+                    DBG_SERIAL_PRINTF("[WiFi] Attempting reconnect %d/%d...\n", connection_failures_ + 1, MAX_RECONNECT_ATTEMPTS);
                     state_ = STATE_CONNECTING;
                     connection_start_time_ = millis();
                     is_connecting_ = true;
-                    if (mdns_started_) {
-                        MDNSResponder::stop();
-                        mdns_started_ = false;
-                    }
-                    WiFi.begin(saved_ssid_, saved_password_);  // 使用保存的配置
-                    yield();  // 重新连接后让出 CPU
+                    WiFi.hostname(getHostname());
+                    WiFi.begin(saved_ssid_, saved_password_);
+                    yield();
                 } else {
                     state_ = STATE_IDLE;
-                    Serial.println("[WiFi] Max attempts reached, staying in IDLE mode");
+                    last_idle_retry_ = millis();
+                    DBG_SERIAL_PRINTF("[WiFi] Max attempts reached, entering slow retry mode\n");
                 }
             }
             break;
@@ -263,8 +274,24 @@ void WiFiManager::handle() {
             if (WiFi.status() == WL_CONNECTED) {
                 state_ = STATE_CONNECTED;
                 connection_failures_ = 0;
+                sta_connected_time_ = millis();
+                noteActivity();
                 GPIOManager::setRedMode(GPIOManager::LED_OFF);
+                TimeManager::onNetworkUp();
                 startMDNS();
+            } else if (saved_ssid_[0] != '\0' &&
+                       WiFi.softAPgetStationNum() == 0 &&
+                       millis() - last_idle_retry_ >= IDLE_RETRY_INTERVAL) {
+                // 路由器重启后自动恢复重连（仅无 AP 配网客户端时，避免干扰配网）
+                last_idle_retry_ = millis();
+                connection_failures_ = 0;
+                state_ = STATE_CONNECTING;
+                connection_start_time_ = millis();
+                is_connecting_ = true;
+                DBG_SERIAL_PRINTF("[WiFi] Periodic reconnect attempt to: %s\n", saved_ssid_);
+                WiFi.hostname(getHostname());
+                WiFi.begin(saved_ssid_, saved_password_);
+                yield();
             }
             break;
 
@@ -275,6 +302,10 @@ void WiFiManager::handle() {
 
 bool WiFiManager::isConnected() {
     return state_ == STATE_CONNECTED;
+}
+
+bool WiFiManager::isConnecting() {
+    return is_connecting_ || sta_connect_pending_ || (state_ == STATE_CONNECTING);
 }
 
 void WiFiManager::saveConfig(const char* ssid, const char* password) {
@@ -297,14 +328,15 @@ void WiFiManager::saveConfig(const char* ssid, const char* password) {
     EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
     EEPROM.commit();
 
-    Serial.printf("[WiFi] Config saved: %s\n", ssid);
-    
+    DBG_SERIAL_PRINTF("[WiFi] Config saved: %s\n", ssid);
+
     // 尝试立即连接
     state_ = STATE_CONNECTING;
     connection_start_time_ = millis();
     is_connecting_ = true;
     connection_failures_ = 0;
-    WiFi.begin(ssid, password);
+    WiFi.hostname(getHostname());
+    WiFi.begin(saved_ssid_, saved_password_);
 }
 
 bool WiFiManager::loadConfig() {
@@ -331,11 +363,11 @@ bool WiFiManager::loadConfig() {
 
 void WiFiManager::reset() {
     EEPROM.write(EEPROM_MAGIC_ADDR, 0);
-    EEPROM.commit();
+    GPIOManager::requestEEPROMCommit();
     memset(saved_ssid_, 0, sizeof(saved_ssid_));
     memset(saved_password_, 0, sizeof(saved_password_));
     WiFi.disconnect();
-    Serial.println("[WiFi] Config reset");
+    DBG_SERIAL_PRINTF("[WiFi] Config reset\n");
 }
 
 void WiFiManager::saveAPPassword(const char* password) {
@@ -355,7 +387,8 @@ void WiFiManager::saveAPPassword(const char* password) {
         WiFi.softAP(ap_ssid_.c_str(), newPass.c_str());
     }
     EEPROM.commit();
-    Serial.println("[WiFi] AP password updated");
+    if (mdns_started_) MDNSResponder::rebind();
+    DBG_SERIAL_PRINTF("[WiFi] AP password updated\n");
 }
 
 String WiFiManager::getAPPassword() {
@@ -418,7 +451,8 @@ void WiFiManager::setAPSuffix(const char* suffix) {
     } else {
         WiFi.softAP(ap_ssid_.c_str(), "");
     }
-    Serial.printf("[WiFi] AP suffix set to %d, SSID: %s\n", val, ap_ssid_.c_str());
+    if (mdns_started_) MDNSResponder::rebind();
+    DBG_SERIAL_PRINTF("[WiFi] AP suffix set to %d, SSID: %s\n", val, ap_ssid_.c_str());
 }
 
 String WiFiManager::getMDNSHostname() {
@@ -436,7 +470,6 @@ String WiFiManager::getHostname() {
     char buf[EEPROM_HOSTNAME_MAX_LEN + 1] = {0};
     for (uint8_t i = 0; i < len; i++) {
         char c = (char)EEPROM.read(EEPROM_HOSTNAME_ADDR + i);
-        // 只允许小写字母、数字和连字符
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
             buf[i] = c;
         } else {
@@ -455,17 +488,14 @@ bool WiFiManager::setHostname(const char* hostname) {
     if (len < 1 || len > EEPROM_HOSTNAME_MAX_LEN) {
         return false;
     }
-    // 首字符必须是字母或数字
     char first = hostname[0];
     if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))) {
         return false;
     }
-    // 尾字符不能是连字符
     char last = hostname[len - 1];
     if (last == '-') {
         return false;
     }
-    // 仅允许小写字母、数字、连字符
     for (size_t i = 0; i < len; i++) {
         char c = hostname[i];
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
@@ -480,7 +510,7 @@ bool WiFiManager::setHostname(const char* hostname) {
     }
     EEPROM.commit();
 
-    // 如果 mDNS 已启动，重启它以应用新域名
+    WiFi.hostname(hostname);
     if (mdns_started_) {
         startMDNS();
     }
@@ -490,14 +520,13 @@ bool WiFiManager::setHostname(const char* hostname) {
 void WiFiManager::resetHostname() {
     EEPROM.write(EEPROM_HOSTNAME_MAGIC_ADDR, 0);
     EEPROM.commit();
+    WiFi.hostname("power");
     if (mdns_started_) {
         startMDNS();
     }
 }
 
 void WiFiManager::startMDNS() {
-    // 自研轻量 responder：双接口（STA+AP）监听 5353 组播，按来源接口回 A 记录。
-    // 替换 core MDNS——它在 AP_STA 双模下绑定接口不可靠，纯 AP 模式下完全不可用。
     MDNSResponder::start();
     mdns_started_ = MDNSResponder::running();
 }
@@ -518,7 +547,7 @@ void WiFiManager::setMdnsAlways(bool enabled) {
     mdns_always_ = enabled;
     EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, enabled ? 0x01 : 0x00);
     EEPROM.commit();
-    Serial.printf("[WiFi] mDNS always-on: %s\n", enabled ? "enabled" : "disabled");
+    DBG_SERIAL_PRINTF("[WiFi] mDNS always-on: %s\n", enabled ? "enabled" : "disabled");
     last_sleep_update_ = 0;   // 立即按新策略生效
     updateSleepMode();
 }
@@ -528,12 +557,7 @@ unsigned long WiFiManager::idleSeconds() {
     return (unsigned long)((millis() - last_activity_ms_) / 1000UL);
 }
 
-// 自适应休眠：把"是否活跃"作为判据，而非让 mDNS 常驻唤醒
-//  - 有 AP 客户端 / STA 未连接 → NONE_SLEEP（配网与保持连接）
-//  - 近 5 分钟内有 Web/MQTT 活动 → NONE_SLEEP（页面响应快、mDNS 可解析）
-//  - 空闲超过 5 分钟 → MODEM_SLEEP（省约 50mA，芯片降温 5-10°C；
-//    此时 mDNS 可能丢组播查询，但用户不在操作，下次访问 HTTP 会立即唤醒）
-// 说明：原实现只要 mDNS responder 运行就永久 NONE_SLEEP，导致 24 小时满功率发热。
+// 自适应休眠（由 updateSleepMode 作为唯一真源控制 WiFi sleep）
 void WiFiManager::updateSleepMode() {
     if (millis() - last_sleep_update_ < 1000) {
         return;
@@ -550,15 +574,20 @@ void WiFiManager::updateSleepMode() {
     } else if (WiFi.softAPgetStationNum() > 0) {
         target = WIFI_NONE_SLEEP;
     } else if (mdns_always_) {
-        target = WIFI_NONE_SLEEP;   // 用户要求域名常醒：放弃省电，保证 mDNS/LLMNR 随时可用
+        target = WIFI_NONE_SLEEP;   // 域名常醒：保证 mDNS/LLMNR 随时可用
     } else if (recently_active) {
         target = WIFI_NONE_SLEEP;   // 活跃期内保持 mDNS 组播监听
     }
 
     if (target != current_sleep_mode_) {
-        WiFi.setSleepMode(target);
+        if (target == WIFI_MODEM_SLEEP) {
+            // MIN_SLEEP_T（listenInterval=0）：每个 DTIM 醒来接收广播/组播，尽可能兼容 mDNS
+            WiFi.setSleepMode(WIFI_MODEM_SLEEP, 0);
+        } else {
+            WiFi.setSleepMode(WIFI_NONE_SLEEP);
+        }
         current_sleep_mode_ = target;
-        Serial.printf("[WiFi] Sleep mode switched to %s\n",
+        DBG_SERIAL_PRINTF("[WiFi] Sleep mode switched to %s\n",
             target == WIFI_NONE_SLEEP ? "NONE" : "MODEM");
         log_buffer_printf_force("[PWR] wifi sleep=%s idle=%lus",
             target == WIFI_NONE_SLEEP ? "NONE" : "MODEM",
@@ -571,7 +600,8 @@ void WiFiManager::stopAP() {
     WiFi.softAPdisconnect(false);
     WiFi.mode(WIFI_STA);
     ap_closed_by_auto_ = true;
-    Serial.println("[WiFi] AP auto-closed, STA mode only");
+    if (mdns_started_) MDNSResponder::rebind();
+    DBG_SERIAL_PRINTF("[WiFi] AP auto-closed, STA mode only\n");
 }
 
 void WiFiManager::restartAP() {
@@ -584,7 +614,8 @@ void WiFiManager::restartAP() {
         WiFi.softAP(ap_ssid_.c_str(), "");
     }
     ap_closed_by_auto_ = false;
-    Serial.printf("[WiFi] AP reopened (SSID: %s)\n", ap_ssid_.c_str());
+    if (mdns_started_) MDNSResponder::rebind();
+    DBG_SERIAL_PRINTF("[WiFi] AP reopened (SSID: %s)\n", ap_ssid_.c_str());
 }
 
 bool WiFiManager::isAutoCloseAPEnabled() {
@@ -595,8 +626,7 @@ void WiFiManager::setAutoCloseAP(bool enabled) {
     auto_close_ap_ = enabled;
     EEPROM.write(EEPROM_AUTO_CLOSE_AP_ADDR, enabled ? 0x01 : 0x00);
     EEPROM.commit();
-    Serial.printf("[WiFi] Auto-close AP: %s\n", enabled ? "enabled" : "disabled");
-    // 如果关闭开关且 AP 之前被自动关闭，立即恢复 AP
+    DBG_SERIAL_PRINTF("[WiFi] Auto-close AP: %s\n", enabled ? "enabled" : "disabled");
     if (!enabled && ap_closed_by_auto_) {
         restartAP();
     }
@@ -610,54 +640,47 @@ void WiFiManager::setWiFiTxPowerLimited(bool enabled) {
     tx_power_limited_ = enabled;
     EEPROM.write(EEPROM_WIFI_TX_POWER_LIMIT_ADDR, enabled ? 0x01 : 0x00);
     EEPROM.commit();
-    // 若已连接且未在 boost 期，立即按新限制重新计算目标功率
     if (state_ == STATE_CONNECTED && power_boost_until_ == 0) {
         int rssi = WiFi.RSSI();
-        float target_power = computeTargetTxPower(rssi, current_tx_power_, enabled);
-        if (target_power != current_tx_power_) {
-            WiFi.setOutputPower(target_power);
-            current_tx_power_ = target_power;
-            Serial.printf("[WiFi] TX power adjusted to %.1fdBm (RSSI %d)\n", target_power, rssi);
+        if (rssi < 0 && rssi >= -100) {
+            float target_power = computeTargetTxPower(rssi, current_tx_power_, enabled);
+            if (target_power != current_tx_power_) {
+                WiFi.setOutputPower(target_power);
+                current_tx_power_ = target_power;
+                DBG_SERIAL_PRINTF("[WiFi] TX power adjusted to %.1fdBm (RSSI %d)\n", target_power, rssi);
+            }
         }
     }
-    Serial.printf("[WiFi] TX power limit: %s\n", enabled ? "enabled" : "disabled");
+    DBG_SERIAL_PRINTF("[WiFi] TX power limit: %s\n", enabled ? "enabled" : "disabled");
 }
 
 // ============================================================================
-// P1: Web 请求时临时提升发射功率
-// 弱信号场景下，访问页面时短时提升到 16.5dBm，30 秒后自动恢复
-// 期间禁用 EEPROM.commit 等高电流操作，避免 BOD 触发
+// P1: 页面加载时临时提升发射功率（仅在弱信号或未限制时短时提升 10 秒）
 // ============================================================================
 
 void WiFiManager::boostTxPower() {
+    if (tx_power_limited_) return;
     constexpr float WEB_REQUEST_BOOST_POWER = 16.5f;
-    constexpr unsigned long WEB_REQUEST_BOOST_MS = 30000;
+    constexpr unsigned long WEB_REQUEST_BOOST_MS = 10000;
 
     unsigned long now = millis();
-    if (power_boost_until_ == 0) {
-        // 首次提升
+    if (power_boost_until_ == 0 || (long)(now - power_boost_until_) >= 0) {
         WiFi.setOutputPower(WEB_REQUEST_BOOST_POWER);
         current_tx_power_ = WEB_REQUEST_BOOST_POWER;
-        Serial.printf("[WiFi] TX power BOOSTED to %.1f dBm for %lu ms\n",
-                      WEB_REQUEST_BOOST_POWER, WEB_REQUEST_BOOST_MS);
-    } else if ((long)(now - power_boost_until_) >= 0) {
-        // 上一轮 boost 已过期但还未恢复（不应发生，handleTxPowerTimeout 应已处理）
-        // 使用 (long) 转换比较，正确处理 millis() 溢出
-        WiFi.setOutputPower(WEB_REQUEST_BOOST_POWER);
-        current_tx_power_ = WEB_REQUEST_BOOST_POWER;
+        DBG_SERIAL_PRINTF("[WiFi] TX power BOOSTED to %.1f dBm for %lu ms\n",
+                          WEB_REQUEST_BOOST_POWER, WEB_REQUEST_BOOST_MS);
     }
     power_boost_until_ = now + WEB_REQUEST_BOOST_MS;
+    if (power_boost_until_ == 0) power_boost_until_ = 1;  // 防止回绕恰好为 0
 }
 
 void WiFiManager::handleTxPowerTimeout() {
     constexpr float WEB_REQUEST_NORMAL_POWER = 14.0f;
-    // 使用 (long) 强制转换比较，正确处理 millis() 49.7 天溢出
     if (power_boost_until_ && (long)(millis() - power_boost_until_) >= 0) {
         power_boost_until_ = 0;
-        // 恢复到正常功率（handle() 中会根据 RSSI 重新调整）
         WiFi.setOutputPower(WEB_REQUEST_NORMAL_POWER);
         current_tx_power_ = WEB_REQUEST_NORMAL_POWER;
-        Serial.println(F("[WiFi] TX power restored to normal"));
+        DBG_SERIAL_PRINTF("[WiFi] TX power restored to normal\n");
     }
 }
 

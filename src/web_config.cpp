@@ -11,6 +11,7 @@
 #include "mqtt_mgr.h"
 #include "time_mgr.h"
 #include <EEPROM.h>
+#include <stdarg.h>
 #include <WiFiClient.h>
 #include <ESP8266HTTPUpdateServer.h>
 #include <ESP8266httpUpdate.h>
@@ -44,20 +45,50 @@ struct CrashDumpRTC {
 extern "C" void custom_crash_callback(struct rst_info* rst_info, uint32_t stack, uint32_t stack_end) {
     static CrashDumpRTC d;
     d.magic = CRASH_DUMP_MAGIC;
-    d.reason = rst_info->reason;
-    d.exccause = rst_info->exccause;
-    d.epc1 = rst_info->epc1;
-    d.epc2 = rst_info->epc2;
-    d.epc3 = rst_info->epc3;
-    d.excvaddr = rst_info->excvaddr;
-    d.depc = rst_info->depc;
+    if (rst_info) {
+        d.reason = rst_info->reason;
+        d.exccause = rst_info->exccause;
+        d.epc1 = rst_info->epc1;
+        d.epc2 = rst_info->epc2;
+        d.epc3 = rst_info->epc3;
+        d.excvaddr = rst_info->excvaddr;
+        d.depc = rst_info->depc;
+    } else {
+        d.reason = d.exccause = d.epc1 = d.epc2 = d.epc3 = d.excvaddr = d.depc = 0;
+    }
     d.sp = stack;
     int n = 0;
-    for (uint32_t p = stack; p + 4 <= stack_end && n < 20; p += 4) {
-        d.stack[n++] = *(uint32_t*)p;
+    // 4 字节对齐且严格限定在 ESP8266 DRAM 区间内，避免崩溃现场读到非法地址触发二次异常/HWDT
+    uint32_t p = (stack + 3u) & ~3u;
+    if (p >= 0x3FFE8000u && stack_end <= 0x40000000u && p <= stack_end) {
+        for (; p + 4u <= stack_end && n < 20; p += 4u) {
+            d.stack[n++] = *(const uint32_t*)p;
+        }
     }
     for (; n < 20; n++) d.stack[n] = 0;
     ESP.rtcUserMemoryWrite(CRASH_DUMP_RTC_OFFSET, (uint32_t*)&d, sizeof(d));
+}
+
+static String jsonEscape(const char* src) {
+    String out;
+    if (!src) return out;
+    out.reserve(strlen(src) + 4);
+    for (const char* p = src; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char)c;
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c >= 32) {
+            out += (char)c;
+        }
+    }
+    return out;
 }
 
 // P0: Web 请求优先级机制
@@ -135,24 +166,28 @@ void WebConfigServer::init() {
         server_->setContentLength(sizeof(INDEX_HTML_GZ));
         server_->send(200, "text/html; charset=UTF-8", "");
         // 分块可靠发送：每块拷入 4 对齐 RAM 缓冲规避 lwIP 奇地址 word 访问崩溃，
-        // 按 write 返回值续传（每块独立超时窗口）解决弱信号下短写截断。
+        // 使用无回绕超时判断、限制单次写入超时并在发送中维护继电器脉冲与喂狗。
         {
             const size_t total = sizeof(INDEX_HTML_GZ);
-            const uint32_t deadline = millis() + 30000;
+            const uint32_t startMs = millis();
+            WiFiClient client = server_->client();
+            client.setTimeout(2000);
             size_t sent = 0;
             uint8_t failures = 0;
-            while (sent < total && failures < 3 && millis() < deadline) {
+            while (sent < total && failures < 3 && client.connected() && (millis() - startMs) < 15000UL) {
                 size_t chunk = total - sent > sizeof(page_send_buf) ? sizeof(page_send_buf) : total - sent;
                 memcpy_P(page_send_buf, (const uint8_t*)INDEX_HTML_GZ + sent, chunk);
-                size_t n = server_->client().write(page_send_buf, chunk);
+                size_t n = client.write(page_send_buf, chunk);
                 if (n == 0) {
                     if (++failures >= 3) break;
-                    delay(1);
-                    ESP.wdtFeed();  // 弱信号下阻塞受限于 deadline，喂狗防硬件看门狗复位
+                    delay(2);
+                    GPIOManager::handleEnablePulse();
+                    ESP.wdtFeed();
                     continue;
                 }
                 failures = 0;
                 sent += n;
+                GPIOManager::handleEnablePulse();
                 yield();
                 ESP.wdtFeed();
             }
@@ -204,12 +239,18 @@ void WebConfigServer::init() {
 
     server_->on("/api/status", HTTP_GET, []() {
         log_req("st-in");
-        WiFiManager::boostTxPower();  // P1: 状态查询时临时提升功率
+        // 不在每 3s 轮询的 /api/status 中刷新 boostTxPower()，避免无限延长 boost 期饿死 flushPendingEEPROM()
         String ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
         uint8_t sh, sm, eh, em;
         GPIOManager::getCycleTime(sh, sm, eh, em);
         MQTTConfig mq = MQTTManager::getConfig();
-        String apPass = WiFiManager::getAPPassword();
+        String escSsid = jsonEscape(WiFiManager::getCurrentSSID().c_str());
+        String escDetectTarget = jsonEscape(GPIOManager::getWiFiDetectTarget().c_str());
+        String escMqServer = jsonEscape(mq.server);
+        String escMqUser = jsonEscape(mq.username);
+        String escMqPass = jsonEscape(mq.password);
+        String escApPass = jsonEscape(WiFiManager::getAPPassword().c_str());
+        String escReset = jsonEscape(ESP.getResetReason().c_str());
 
         time_t nowTs = TimeManager::now();
         struct tm* tinfo = localtime(&nowTs);
@@ -239,7 +280,7 @@ void WebConfigServer::init() {
             "\"ap\":\"%s\",\"aps\":\"%s\",\"host\":\"%s\",\"cv\":%d,\"bat\":%s,\"acap\":%s,\"wtpl\":%s,\"syslog\":%s,\"slp\":%d,\"mda\":%s,\"rst\":\"%s\"}",
             WiFiManager::isConnected() ? "true" : "false",
             ip.c_str(),
-            WiFiManager::getCurrentSSID().c_str(),
+            escSsid.c_str(),
             WiFiManager::getCurrentRSSI(),
             VERSION,
             millis() / 1000,
@@ -282,7 +323,7 @@ void WebConfigServer::init() {
             EnergyManager::getMonthlyEnergy() / 1000.0f,
             EnergyManager::getLastMonthEnergy() / 1000.0f,
             GPIOManager::isWiFiDetectEnabled() ? "true" : "false",
-            GPIOManager::getWiFiDetectTarget().c_str(),
+            escDetectTarget.c_str(),
             GPIOManager::isWiFiDetectLinkTimer() ? "true" : "false",
             GPIOManager::getWiFiDetectRssiThreshold(),
             GPIOManager::getWiFiDetectMac().c_str(),
@@ -293,11 +334,11 @@ void WebConfigServer::init() {
             GPIOManager::getWiFiDetectRelayOnlyMaster() ? "true" : "false",
             GPIOManager::isButtonDetectEnabled() ? "true" : "false",
             mq.enabled ? "true" : "false",
-            mq.server,
+            escMqServer.c_str(),
             mq.port,
-            mq.username,
-            mq.password,
-            apPass.c_str(),
+            escMqUser.c_str(),
+            escMqPass.c_str(),
+            escApPass.c_str(),
             WiFiManager::getAPSuffix().c_str(),
             WiFiManager::getHostname().c_str(),
             EEPROM.read(EEPROM_CARD_VISIBILITY_ADDR),
@@ -307,33 +348,37 @@ void WebConfigServer::init() {
             log_buffer_is_enabled() ? "true" : "false",
             (int)WiFi.getSleepMode(),
             WiFiManager::isMdnsAlways() ? "true" : "false",
-            ESP.getResetReason().c_str()
+            escReset.c_str()
         );
-        int len = strlen(status_buf);
+        int len = (int)strnlen(status_buf, sizeof(status_buf));
         uint8_t cpCount = GPIOManager::getCyclePeriodCount();
-        if (len > 0 && status_buf[len-1] == '}') {
+        if (len > 0 && len < (int)sizeof(status_buf) && status_buf[len - 1] == '}') {
             status_buf[--len] = '\0';
-            len += snprintf(status_buf + len, sizeof(status_buf) - len, ",\"cp\":[");
-            for (uint8_t i = 0; i < cpCount && len < (int)sizeof(status_buf) - 40; i++) {
-                uint8_t psh,psm,peh,pem;
+            auto appendFmt = [&](const char* fmt, ...) {
+                if (len < 0 || (size_t)len >= sizeof(status_buf) - 1) return;
+                va_list ap;
+                va_start(ap, fmt);
+                int w = vsnprintf(status_buf + len, sizeof(status_buf) - (size_t)len, fmt, ap);
+                va_end(ap);
+                if (w > 0) {
+                    size_t avail = sizeof(status_buf) - 1 - (size_t)len;
+                    len += ((size_t)w > avail) ? (int)avail : w;
+                }
+            };
+            appendFmt(",\"cp\":[");
+            for (uint8_t i = 0; i < cpCount && len < (int)sizeof(status_buf) - 48; i++) {
+                uint8_t psh, psm, peh, pem;
                 if (GPIOManager::getCyclePeriod(i, psh, psm, peh, pem)) {
-                    if (i > 0 && len < (int)sizeof(status_buf) - 1) status_buf[len++] = ',';
-                    len += snprintf(status_buf + len, sizeof(status_buf) - len,
-                        "{\"sh\":%d,\"sm\":%d,\"eh\":%d,\"em\":%d}", psh, psm, peh, pem);
+                    appendFmt("%s{\"sh\":%d,\"sm\":%d,\"eh\":%d,\"em\":%d}", i ? "," : "", psh, psm, peh, pem);
                 }
             }
-            if (len < (int)sizeof(status_buf) - 20) {
-                len += snprintf(status_buf + len, sizeof(status_buf) - len, "],\"card_order\":[");
-                for (uint8_t i = 0; i < 6 && len < (int)sizeof(status_buf) - 10; i++) {
-                    if (i > 0 && len < (int)sizeof(status_buf) - 1) status_buf[len++] = ',';
-                    uint8_t v = EEPROM.read(EEPROM_CARD_ORDER_ADDR + i);
-                    if (v > 5) v = i;
-                    len += snprintf(status_buf + len, sizeof(status_buf) - len, "%d", v);
-                }
-                if (len < (int)sizeof(status_buf) - 2) {
-                    len += snprintf(status_buf + len, sizeof(status_buf) - len, "]}");
-                }
+            appendFmt("],\"card_order\":[");
+            for (uint8_t i = 0; i < 6; i++) {
+                uint8_t v = EEPROM.read(EEPROM_CARD_ORDER_ADDR + i);
+                if (v > 5) v = i;
+                appendFmt("%s%d", i ? "," : "", v);
             }
+            appendFmt("]}");
         }
         server_->send(200, "application/json", status_buf);
         log_req("st-out");
@@ -342,9 +387,9 @@ void WebConfigServer::init() {
 
     // Debug API for SY7T609
     server_->on("/api/debug", HTTP_GET, []() {
-        String json = "{\"log\":";
-        json += "\"" + SY7T609::getDebugLog() + "\"";
-        json += ",\"meterEnabled\":" + String(SY7T609::isEnabled() ? "true" : "false");
+        String json = "{\"log\":\"";
+        json += jsonEscape(SY7T609::getDebugLog().c_str());
+        json += "\",\"meterEnabled\":" + String(SY7T609::isEnabled() ? "true" : "false");
         json += ",\"meterReady\":" + String(SY7T609::isReady() ? "true" : "false");
         json += ",\"flashMode\":" + String(SY7T609::isFlashMode() ? "true" : "false");
         json += "}";
@@ -583,8 +628,6 @@ void WebConfigServer::init() {
             int v = val.toInt();
             if (v < 0) v = 0;
             if (v > 255) v = 255;
-            EEPROM.write(EEPROM_AP_SUFFIX_ADDR, v);
-            EEPROM.commit();
             WiFiManager::setAPSuffix(String(v).c_str());
         }
         server_->send(200, "application/json", "{\"ok\":true}");
@@ -654,7 +697,9 @@ void WebConfigServer::init() {
             if (connect_was_wifi_detect_) {
                 GPIOManager::setWiFiDetectEnabled(true);
             }
-            server_->send(200, "application/json", "{\"ok\":true,\"status\":\"connected\",\"ssid\":\"" + connect_ssid_ + "\",\"ip\":\"" + WiFi.localIP().toString() + "\"}");
+            server_->send(200, "application/json",
+                "{\"ok\":true,\"status\":\"connected\",\"ssid\":\"" + jsonEscape(connect_ssid_.c_str()) +
+                "\",\"ip\":\"" + WiFi.localIP().toString() + "\"}");
         } else if (millis() - connect_start_ > 15000) {
             connect_pending_ = false;
             if (connect_was_wifi_detect_) {
@@ -737,24 +782,28 @@ void WebConfigServer::init() {
     });
 
     server_->on("/api/restart", HTTP_POST, []() {
+        GPIOManager::flushPendingEEPROM(true);
         server_->send(200, "application/json", "{\"ok\":true}");
         delay(100);
         ESP.restart();
     });
 
     server_->on("/api/reset", HTTP_POST, []() {
+        ESP.wdtFeed();
         for (int i = 0; i < 1024; i++) {
-            if (i == EEPROM_SY7T609_ENABLED_ADDR) {
-                EEPROM.write(i, 1); // 电量检测默认开启
-            } else {
-                EEPROM.write(i, 0);
-            }
+            EEPROM.write(i, 0);
         }
-        EEPROM.commit();
+        // 保留出厂默认开启的配置项与当前布局版本号
+        EEPROM.write(EEPROM_SY7T609_ENABLED_ADDR, 1);
+        EEPROM.write(EEPROM_MDNS_ALWAYS_ADDR, 1);
+        EEPROM.write(EEPROM_SYS_LOG_ENABLED_ADDR, 1);
+        EEPROM.write(EEPROM_RED_LED_ADDR, 1);
+        EEPROM.write(EEPROM_LAYOUT_VERSION_ADDR, EEPROM_LAYOUT_VERSION);
         // 重新初始化默认配置，确保各模块状态一致
         GPIOManager::reset();
         WiFiManager::reset();
         EnergyManager::reset();
+        ESP.wdtFeed();
         server_->send(200, "application/json", "{\"ok\":true}");
         delay(100);
         ESP.restart();
@@ -789,7 +838,7 @@ void WebConfigServer::init() {
 
     // 继电器动作记录（EEPROM 持久化，掉电保留，环形 24 条）
     server_->on("/api/relaylog", HTTP_GET, []() {
-        static char rb[1400];
+        static char rb[1792];
         RelayLog::dump(rb, sizeof(rb));
         server_->send(200, "text/plain; charset=utf-8", rb);
     });
@@ -870,10 +919,15 @@ void WebConfigServer::init() {
             (unsigned)d.magic, (unsigned)d.reason, (unsigned)d.exccause,
             (unsigned)d.epc1, (unsigned)d.epc2, (unsigned)d.epc3,
             (unsigned)d.excvaddr, (unsigned)d.depc, (unsigned)d.sp);
-        for (int i = 0; i < 20 && n > 0 && n < (int)sizeof(json) - 16; i++) {
-            n += snprintf(json + n, sizeof(json) - n, "%s\"%08X\"", i ? "," : "", (unsigned)d.stack[i]);
+        if (n < 0) n = 0;
+        if ((size_t)n >= sizeof(json)) n = (int)sizeof(json) - 1;
+        for (int i = 0; i < 20 && n < (int)sizeof(json) - 16; i++) {
+            int w = snprintf(json + n, sizeof(json) - (size_t)n, "%s\"%08X\"", i ? "," : "", (unsigned)d.stack[i]);
+            if (w <= 0) break;
+            size_t avail = sizeof(json) - 1 - (size_t)n;
+            n += ((size_t)w > avail) ? (int)avail : w;
         }
-        if (n > 0 && n < (int)sizeof(json) - 2) { json[n++] = ']'; json[n++] = '}'; json[n] = 0; }
+        if (n < (int)sizeof(json) - 2) { json[n++] = ']'; json[n++] = '}'; json[n] = 0; }
         server_->send(200, "application/json", json);
     });
 
@@ -1001,7 +1055,9 @@ void WebConfigServer::init() {
             GPIOManager::setBillingThresholdMoney(money);
         }
         if (server_->hasArg("time")) {
-            int minutes = server_->arg("time").toInt();
+            long minutes = server_->arg("time").toInt();
+            if (minutes < 1) minutes = 1;
+            if (minutes > 65535) minutes = 65535;
             GPIOManager::setBillingThresholdTime((uint16_t)minutes);
         }
         if (server_->hasArg("mode")) {
@@ -1045,7 +1101,9 @@ void WebConfigServer::init() {
             GPIOManager::setBillingThresholdMoney(money);
         }
         if (server_->hasArg("time")) {
-            int minutes = server_->arg("time").toInt();
+            long minutes = server_->arg("time").toInt();
+            if (minutes < 1) minutes = 1;
+            if (minutes > 65535) minutes = 65535;
             GPIOManager::setBillingThresholdTime((uint16_t)minutes);
         }
         if (server_->hasArg("threshold")) {
@@ -1147,10 +1205,11 @@ void WebConfigServer::init() {
         if (server_->hasArg("onlyMaster")) {
             GPIOManager::setWiFiDetectRelayOnlyMaster(server_->arg("onlyMaster") == "true");
         }
-        char buf[256];
+        char buf[300];
+        String escTarget = jsonEscape(GPIOManager::getWiFiDetectTarget().c_str());
         snprintf(buf, sizeof(buf), "{\"enabled\":%s,\"target\":\"%s\",\"timeout\":%d,\"linkTimer\":%s,\"rssi\":%d,\"scanSpeed\":%d,\"mac\":\"%s\",\"present\":%s,\"powerCheck\":%s,\"onlyMaster\":%s}",
             GPIOManager::isWiFiDetectEnabled() ? "true" : "false",
-            GPIOManager::getWiFiDetectTarget().c_str(),
+            escTarget.c_str(),
             GPIOManager::getWiFiDetectTimeout(),
             GPIOManager::isWiFiDetectLinkTimer() ? "true" : "false",
             GPIOManager::getWiFiDetectRssiThreshold(),
@@ -1172,35 +1231,42 @@ void WebConfigServer::init() {
         server_->send(200, "application/json", buf);
     });
 
-    // 扫描 WiFi 网络（改为异步扫描并在等待期间喂狗，避免同步阻塞触发 Hardware Watchdog）
+    // 扫描 WiFi 网络（异步扫描 + 合理让出 CPU 与喂狗，使用静态定长数组避免 4KB CONT 栈溢出）
     server_->on("/api/scan", HTTP_GET, []() {
+        // STA 正在连接路由器时避免调用 scanNetworks 打断连接握手
+        if (WiFiManager::isConnecting()) {
+            server_->send(200, "application/json", "[]");
+            return;
+        }
         int8_t scanStatus = WiFi.scanComplete();
         if (scanStatus == WIFI_SCAN_RUNNING) {
-            // 已有扫描在运行，等待其完成
             unsigned long scanStart = millis();
-            while (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
-                yield();
+            while ((scanStatus = WiFi.scanComplete()) == WIFI_SCAN_RUNNING) {
+                delay(20);
+                GPIOManager::handleEnablePulse();
                 ESP.wdtFeed();
-                if (millis() - scanStart > 10000) {
+                if (millis() - scanStart > 6000UL) {
                     server_->send(200, "application/json", "[]");
                     return;
                 }
             }
-            scanStatus = WiFi.scanComplete();
         } else if (scanStatus < 0) {
-            // 启动新异步扫描
-            WiFi.scanNetworks(true, true);
+            ESP.wdtFeed();
+            int8_t started = WiFi.scanNetworks(true, false);
+            if (started != WIFI_SCAN_RUNNING) {
+                server_->send(200, "application/json", "[]");
+                return;
+            }
             unsigned long scanStart = millis();
-            while (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
-                yield();
+            while ((scanStatus = WiFi.scanComplete()) == WIFI_SCAN_RUNNING) {
+                delay(20);
+                GPIOManager::handleEnablePulse();
                 ESP.wdtFeed();
-                if (millis() - scanStart > 10000) {
-                    WiFi.scanDelete();
+                if (millis() - scanStart > 6000UL) {
                     server_->send(200, "application/json", "[]");
                     return;
                 }
             }
-            scanStatus = WiFi.scanComplete();
         }
 
         if (scanStatus < 0) {
@@ -1210,16 +1276,22 @@ void WebConfigServer::init() {
         }
 
         int n = scanStatus;
-        struct WiFiAP { String ssid; int rssi; bool enc; };
-        WiFiAP aps[32];
+        struct ScanAP { char ssid[33]; int16_t rssi; bool enc; };
+        std::unique_ptr<ScanAP[]> aps(new (std::nothrow) ScanAP[24]);
+        if (!aps) {
+            WiFi.scanDelete();
+            server_->send(503, "application/json", "[]");
+            return;
+        }
         int apCount = 0;
-        for (int i = 0; i < n && apCount < 32; i++) {
+        for (int i = 0; i < n && apCount < 24; i++) {
             String ssid = WiFi.SSID(i);
-            int rssi = WiFi.RSSI(i);
+            if (ssid.length() == 0) continue;
+            int16_t rssi = (int16_t)WiFi.RSSI(i);
             bool enc = (WiFi.encryptionType(i) != ENC_TYPE_NONE);
             bool found = false;
             for (int j = 0; j < apCount; j++) {
-                if (aps[j].ssid == ssid) {
+                if (strncmp(aps[j].ssid, ssid.c_str(), 32) == 0) {
                     found = true;
                     if (rssi > aps[j].rssi) {
                         aps[j].rssi = rssi;
@@ -1229,16 +1301,29 @@ void WebConfigServer::init() {
                 }
             }
             if (!found) {
-                aps[apCount++] = {ssid, rssi, enc};
+                strncpy(aps[apCount].ssid, ssid.c_str(), 32);
+                aps[apCount].ssid[32] = '\0';
+                aps[apCount].rssi = rssi;
+                aps[apCount].enc = enc;
+                apCount++;
             }
         }
-        String json = "[";
+        WiFi.scanDelete();
+
+        String json;
+        json.reserve(apCount * 48 + 8);
+        json = "[";
         for (int i = 0; i < apCount; i++) {
             if (i > 0) json += ",";
-            json += "{\"ssid\":\"" + aps[i].ssid + "\",\"rssi\":" + aps[i].rssi + ",\"enc\":" + (aps[i].enc ? "true" : "false") + "}";
+            json += "{\"ssid\":\"";
+            json += jsonEscape(aps[i].ssid);
+            json += "\",\"rssi\":";
+            json += String(aps[i].rssi);
+            json += ",\"enc\":";
+            json += (aps[i].enc ? "true" : "false");
+            json += "}";
         }
         json += "]";
-        WiFi.scanDelete();
         server_->send(200, "application/json", json);
     });
 
@@ -1255,19 +1340,17 @@ void WebConfigServer::init() {
     });
 
     server_->onNotFound([]() {
-        // Captive Portal：AP 模式下所有未匹配请求重定向到配置页。
-        // 使用 AP IP 而非 .local 主机名，避免 iOS 某些版本因 mDNS 解析未完成而无法弹出门户。
-        String host = WiFiManager::getMDNSHostname();
-        if (host.length() == 0) host = "power";
+        // Captive Portal：仅当请求来自 SoftAP 接口时重定向到 AP 配置页；
+        // STA 局域网访问未知路径（如 /favicon.ico）直接返回 404，避免误跳 192.168.4.1 卡死浏览器。
         IPAddress apIP = WiFi.softAPIP();
-        String portalUrl;
-        if (apIP[0] != 0) {
-            portalUrl = String("http://") + apIP.toString() + "/";
-        } else {
-            portalUrl = String("http://") + host + ".local/";
+        IPAddress localIP = server_->client().localIP();
+        if ((WiFi.getMode() & WIFI_AP) && apIP[0] != 0 && localIP == apIP) {
+            String portalUrl = String("http://") + apIP.toString() + "/";
+            server_->sendHeader("Location", portalUrl, true);
+            server_->send(302, "text/plain", "");
+            return;
         }
-        server_->sendHeader("Location", portalUrl, true);
-        server_->send(302, "text/plain", "");
+        server_->send(404, "text/plain", "Not Found");
     });
 
     server_->begin();
