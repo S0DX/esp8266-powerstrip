@@ -2,7 +2,7 @@
 
 # 🔌 智能插排固件
 
-### ESP8266 Smart Power Strip Firmware · v5.10.25
+### ESP8266 Smart Power Strip Firmware · v5.10.26
 
 <img src="docs/screenshots/banner.svg" alt="Smart Power Strip Banner" width="640"/>
 
@@ -685,6 +685,7 @@ MIT License
 
 ## 版本历史
 
+- **v5.10.26** - 修复手机版横滑翻页：手指落在「24 小时时间段循环」卡片与「设备信息」卡片上时无法左右滑动（这两张卡此前整体被标了 `no-swipe`）；现在只有循环卡内的时间轴（`#cycleTrack`，需横向拖拽创建时段）保持禁滑，卡片其余区域与设备信息卡均可横滑翻页
 - **v5.10.25** - **在线固件更新闭环加固**：替换默认 `ESP8266HTTPUpdateServer` 为自研加固 `/update`（刷写期间禁止 WiFi 休眠/扫描/计量并持续喂狗、刷写前自动落盘 EEPROM、校验 `0xE9` 魔数与最小体积、失败严格返回 HTTP 500 JSON，消除失败误报成功）；`/api/checkupdate` 新增 `freeSpace` 预校验；前端补齐 30 分钟静默自动查新、修复轮询误清 `updBadge` 与失败后 `_upgrading` 锁死 Bug、升级为四源并行检测 + 四 CDN 镜像顺序容错下载（`cdn/fastly/gcore.jsdelivr` + `raw.githubusercontent`）+ 浏览器端魔数/SHA-256 校验，移除手动 OTA 误关 EEPROM 电表开关逻辑；新增 `.github/workflows/release.yml`（支持 `workflow_dispatch` 云端一键发版与 tag 发布）并加固 `scripts/release.py`（强制干净编译、魔数与编入版本号断言、`--notes`/`--dry-run`、自动刷新 jsDelivr 缓存）；**三档省电架构与深度功耗优化**：新增「常醒 / 均衡 (Modem-sleep) / 极致 (Light-sleep)」三档省电选择器（EEPROM `146`，`/api/power_mode`，Web「功耗优化」卡片实时显示休眠态、热点态与发射功率）；均衡/极致模式联网后自动关闭冗余 SoftAP 切入纯 STA 休眠并在断网时自动恢复；**GPIO4 按键 `IRAM_ATTR` 中断 + mDNS/LLMNR `onRx` 轻量 `esp_schedule()` 亚毫秒唤醒**（命中 `power.local` 提前唤醒至 `NONE_SLEEP`，兼顾单芯片 ~3–8 mA 空闲电流与即时响应）；空闲主循环动态 `esp_delay(20/100)`；继电器全关空闲时 SY7T609 降频至 3s/5s、MQTT 心跳与空闲上报放宽至 60s；`boostTxPower()` 超时立即回落至 RSSI 适配功率；**硬件看门狗与稳定性加固**（`ArduinoOTA.begin(false)` 禁用 Core `LEAmDNS`、继电器使能脉冲 `Ticker` 10ms 自动拉高兜底、消除扫描重入与 `/api/scan` 栈溢出、异步 `RelayLog` 提交防 `flushPendingEEPROM` 饿死、MQTT 2s 超时、修复 `ButtonDetect`/计费历史/月度电量滚存/红灯闪烁计时冲突与 `custom_crash_callback` 边界防护）
 - **v5.10.24** - 重新构建发布（修复 v5.10.23 首次发布时构建未重编、版本字符串仍为 5.10.22 的问题）；内容同 v5.10.23：EEPROM 地址冲突修复与迁移、UART0 串口冲突修复（`DBG_SERIAL_PRINTF`）、mDNS/LLMNR responder 重写（UdpContext/netif）、拔除检测空载死区修复（`p >= 0.0f` + 电压 >50V 校验）、Web JSON 转义、SY7T609 分段喂狗（`delayWithWdt`）、WiFi `isConnecting()`
 - **v5.10.23** - 底层稳定性修复合集：**EEPROM 地址冲突修复**（`MDNS_ALWAYS` 219→144、`SY7T609_CALIB_FLAG` 212→145；拔除断电阈值与红灯开关地址集中到 config.h 统一管理，防止覆盖）；**UART0 串口冲突修复**（SY7T609 占用 UART0 时调试日志不再写 Serial，新增 `DBG_SERIAL_PRINTF`）；**mDNS/LLMNR responder 重写**（改用 UdpContext/netif 接口，遵循 RFC 6762/4795）；**拔除检测空载死区修复**（空载时芯片把功率钳到 0.0W 导致检测失效——改为 `p >= 0.0f` 参与判定，并用电压 >50V 排除未上电无效读数）；**Web JSON 字符串转义**（`jsonEscape`）；SY7T609 `delay` 分段喂狗（`delayWithWdt`）；WiFi 增加 `isConnecting()` 接口

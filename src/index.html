@@ -427,7 +427,7 @@ pre{scrollbar-width:none}
 <div class="card-title">24 小时时间段循环</div>
 <div style="position:relative;margin-top:24px">
 <div id="cycleTip" class="cycle-tip" style="display:none">--:--</div>
-<div class="cycle-track" id="cycleTrack"></div>
+<div class="cycle-track no-swipe" id="cycleTrack"></div>
 <div class="cycle-scale"><span>0点</span><span>6点</span><span>12点</span><span>18点</span><span>24点</span></div>
 </div>
 <p id="cycleMsg" style="display:none;font-size:12px;color:#ff3b30;margin:8px 0 0"></p>
@@ -1246,14 +1246,13 @@ function mobileArrange(){
     b.innerHTML='<span class="mt">长通模式 · 主路常开</span><span class="mx" onclick="toggleLatch()">退出</span>';
     m.insertBefore(b,m.firstChild);
   }
-  // 循环卡移入屏 2（首次搬移；后续渲染中保持，仅补 no-swipe 标记）
+  // 循环卡移入屏 2（首次搬移；后续渲染中保持）。仅时间轴 #cycleTrack 内部禁止滑动
+  // （那里要横向拖拽创建时段），卡片其余区域（标题/星期/按钮/时段列表）允许横滑翻页。
   if(cycleCard){
-    cycleCard.classList.add('no-swipe');
     document.getElementById('mp2').appendChild(cycleCard);
   }
-  // 设备信息/系统信息卡移入屏 3 最底部（首次搬移；后续渲染中保持）
+  // 设备信息/系统信息卡移入屏 3 最底部（首次搬移；后续渲染中保持），允许横滑翻页
   if(sysinfoCard){
-    sysinfoCard.classList.add('no-swipe');
     document.getElementById('mp3').appendChild(sysinfoCard);
   }
   // 手机版固定编排，隐藏"主页卡片排序"卡（桌面版保留排序功能）
